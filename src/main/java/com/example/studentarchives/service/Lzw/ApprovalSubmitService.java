@@ -8,9 +8,16 @@ import com.example.studentarchives.entity.approval.ApprovalFlowStep;
 import com.example.studentarchives.entity.approval.ApprovalInstance;
 import com.example.studentarchives.entity.approval.ApprovalNode;
 import com.example.studentarchives.entity.approval.PendingApproval;
+import com.example.studentarchives.entity.archive.Archive;
+import com.example.studentarchives.entity.award.AwardApplication;
+import com.example.studentarchives.entity.career.CareerPlan;
+import com.example.studentarchives.entity.embed.ArchiveAuditInfo;
+import com.example.studentarchives.entity.log.AuditLog;
 import com.example.studentarchives.entity.message.UserMessage;
 import com.example.studentarchives.entity.user.RoleScope;
 import com.example.studentarchives.entity.user.UserRole;
+import com.example.studentarchives.enums.ApplyStatusEnum;
+import com.example.studentarchives.enums.AuditActionEnum;
 import com.example.studentarchives.exception.BusinessException;
 import com.example.studentarchives.repository.ApprovalDelegationRepository;
 import com.example.studentarchives.repository.ApprovalFlowMappingRepository;
@@ -18,16 +25,24 @@ import com.example.studentarchives.repository.ApprovalFlowRepository;
 import com.example.studentarchives.repository.ApprovalFlowStepRepository;
 import com.example.studentarchives.repository.ApprovalInstanceRepository;
 import com.example.studentarchives.repository.ApprovalNodeRepository;
+import com.example.studentarchives.repository.ArchiveRepository;
+import com.example.studentarchives.repository.AuditLogRepository;
+import com.example.studentarchives.repository.AwardApplicationRepository;
+import com.example.studentarchives.repository.CareerPlanRepository;
 import com.example.studentarchives.repository.PendingApprovalRepository;
 import com.example.studentarchives.repository.RoleRepository;
 import com.example.studentarchives.repository.RoleScopeRepository;
 import com.example.studentarchives.repository.UserMessageRepository;
 import com.example.studentarchives.repository.UserRepository;
 import com.example.studentarchives.repository.UserRoleRepository;
+import com.example.studentarchives.service.Fmy.AdminScoreService;
+import com.example.studentarchives.service.Fmy.AutoAuditConfigService;
 import com.example.studentarchives.service.Fmy.TeacherScopeValidator;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -54,11 +69,20 @@ import java.util.stream.Collectors;
  * 仍解析不到（连校级管理员都不存在）时抛出业务异常使提交回滚，避免「已提交但无待办」的不一致。
  * 该服务同时提供 {@link #createStepNode} 供多级审批流转（{@code AuditTaskService} 在审批通过后
  * 推进到下一步）复用同一套解析口径。
+ * <p>
+ * 自动审核：管理员在「审批流程配置」开启自动审核并勾选类型后，命中清单的提交不走待办流程，
+ * 直接置为已通过并补写审核记录、通知学生、触发评分重算（见 {@link #autoApprove}）。
  */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class ApprovalSubmitService {
+
+    /** 自动审核记录的兜底审核人（学校无可用管理员时使用，表示系统账号） */
+    private static final long SYSTEM_AUDITOR_ID = 0L;
+
+    /** 自动审核记录的统一审核意见 */
+    private static final String AUTO_AUDIT_COMMENT = "该申报类型已开启自动审核，系统自动通过";
 
     private final ApprovalFlowMappingRepository flowMappingRepository;
     private final ApprovalFlowRepository flowRepository;
@@ -73,6 +97,12 @@ public class ApprovalSubmitService {
     private final ApprovalDelegationRepository approvalDelegationRepository;
     private final UserMessageRepository userMessageRepository;
     private final TeacherScopeValidator scopeValidator;
+    private final AutoAuditConfigService autoAuditConfigService;
+    private final ArchiveRepository archiveRepository;
+    private final AwardApplicationRepository awardApplicationRepository;
+    private final CareerPlanRepository careerPlanRepository;
+    private final AuditLogRepository auditLogRepository;
+    private final AdminScoreService adminScoreService;
 
     /**
      * 提交后生成待审核任务（失败抛出 BusinessException，使调用方提交事务回滚）。
@@ -93,6 +123,11 @@ public class ApprovalSubmitService {
                                String applicantNo, String title, String categoryLabel,
                                LocalDateTime submittedAt) {
         try {
+            // 命中自动审核配置：不生成待办，直接置为已通过
+            if (autoAuditConfigService.isAutoApproved(schoolId, approvableType, businessSubType)) {
+                autoApprove(schoolId, approvableType, approvableId, applicantId, title);
+                return;
+            }
             doCreate(schoolId, approvableType, businessSubType, approvableId, applicantId,
                     applicantName, applicantNo, title, categoryLabel, submittedAt);
         } catch (BusinessException e) {
@@ -102,6 +137,135 @@ public class ApprovalSubmitService {
                     approvableType, approvableId, e.getMessage(), e);
             throw new BusinessException(ResultCode.APPROVAL_TASK_CREATE_FAILED);
         }
+    }
+
+    /**
+     * 自动审核通过：状态、审核记录、学生通知与人工「终审通过」保持同一口径。
+     * <p>
+     * 审核人优先取开启自动审核配置的管理员（审核历史可按人追溯），该账号缺失/停用时回退校级管理员；
+     * 评分重算在事务提交后异步提交，失败仅记日志，不影响本次提交结果。
+     */
+    private void autoApprove(Long schoolId, String approvableType, Long approvableId,
+                             Long applicantId, String title) {
+        LocalDateTime now = LocalDateTime.now();
+        Long auditorId = autoAuditConfigService.resolveOperatorId(schoolId);
+        if (auditorId == null || !isEnabledUser(auditorId)) {
+            auditorId = resolveFallbackAuditor(schoolId);
+        }
+        long auditUserId = auditorId != null ? auditorId : SYSTEM_AUDITOR_ID;
+
+        ApprovableSnapshot snapshot = markApproved(approvableType, approvableId, now, auditUserId);
+
+        AuditLog entry = new AuditLog();
+        entry.setAuditableType(approvableType);
+        entry.setAuditableId(approvableId);
+        entry.setAuditorId(auditUserId);
+        entry.setAction(AuditActionEnum.APPROVE.getValue());
+        entry.setComment(AUTO_AUDIT_COMMENT);
+        entry.setVersion(snapshot.version() != null ? snapshot.version() : 1);
+        entry.setIsDeletable(0);
+        auditLogRepository.save(entry);
+
+        notifyApplicantAutoApproved(applicantId, title, approvableType, approvableId);
+
+        if (snapshot.semesterId() != null) {
+            Long triggerId = auditorId;
+            runAfterCommit(() -> {
+                try {
+                    adminScoreService.submitStudentRecalculation(
+                            schoolId, applicantId, snapshot.semesterId(), triggerId);
+                } catch (Exception e) {
+                    log.error("自动审核通过后提交评分重算失败: approvableType={}, approvableId={}, err={}",
+                            approvableType, approvableId, e.getMessage(), e);
+                }
+            });
+        }
+
+        log.info("自动审核通过: approvableType={}, approvableId={}, auditorId={}",
+                approvableType, approvableId, auditUserId);
+    }
+
+    /** 将申报主体置为已通过并回填审核时间/审核人，返回学期与版本快照 */
+    private ApprovableSnapshot markApproved(String approvableType, Long approvableId,
+                                            LocalDateTime now, Long auditorId) {
+        if (AutoAuditConfigService.TYPE_ARCHIVE.equals(approvableType)) {
+            Archive archive = archiveRepository.findById(approvableId)
+                    .orElseThrow(() -> new BusinessException(ResultCode.DATA_NOT_EXIST, "档案记录不存在"));
+            archive.setStatus(ApplyStatusEnum.APPROVED.getValue());
+            ArchiveAuditInfo auditInfo = archive.getAuditInfo() != null ? archive.getAuditInfo() : new ArchiveAuditInfo();
+            auditInfo.setPassedAt(now);
+            auditInfo.setAuditedAt(now);
+            auditInfo.setAuditorId(auditorId);
+            archive.setAuditInfo(auditInfo);
+            archiveRepository.save(archive);
+            return new ApprovableSnapshot(archive.getSemesterId(), auditInfo.getCurrentVersion());
+        }
+        if (AutoAuditConfigService.TYPE_AWARD.equals(approvableType)) {
+            AwardApplication award = awardApplicationRepository.findById(approvableId)
+                    .orElseThrow(() -> new BusinessException(ResultCode.DATA_NOT_EXIST, "奖项记录不存在"));
+            award.setStatus(ApplyStatusEnum.APPROVED.getValue());
+            ArchiveAuditInfo auditInfo = award.getAuditInfo() != null ? award.getAuditInfo() : new ArchiveAuditInfo();
+            auditInfo.setPassedAt(now);
+            auditInfo.setAuditedAt(now);
+            auditInfo.setAuditorId(auditorId);
+            award.setAuditInfo(auditInfo);
+            awardApplicationRepository.save(award);
+            return new ApprovableSnapshot(award.getSemesterId(), auditInfo.getCurrentVersion());
+        }
+        if (AutoAuditConfigService.TYPE_CAREER_PLAN.equals(approvableType)) {
+            CareerPlan plan = careerPlanRepository.findById(approvableId)
+                    .orElseThrow(() -> new BusinessException(ResultCode.DATA_NOT_EXIST, "规划记录不存在"));
+            plan.setStatus(ApplyStatusEnum.APPROVED.getValue());
+            ArchiveAuditInfo auditInfo = plan.getAuditInfo() != null ? plan.getAuditInfo() : new ArchiveAuditInfo();
+            auditInfo.setPassedAt(now);
+            auditInfo.setAuditedAt(now);
+            auditInfo.setAuditorId(auditorId);
+            plan.setAuditInfo(auditInfo);
+            careerPlanRepository.save(plan);
+            return new ApprovableSnapshot(plan.getSemesterId(), auditInfo.getCurrentVersion());
+        }
+        throw new BusinessException(ResultCode.PARAM_ERROR, "不支持的申报类型: " + approvableType);
+    }
+
+    /** 自动审核通过后通知学生（消息失败不影响提交结果） */
+    private void notifyApplicantAutoApproved(Long applicantId, String title,
+                                             String approvableType, Long approvableId) {
+        try {
+            UserMessage msg = new UserMessage();
+            msg.setUserId(applicantId);
+            msg.setSenderType(1);
+            msg.setCategory("audit_remind");
+            msg.setTitle("申报审核通过");
+            msg.setContent("您的申报「" + title + "」属于自动审核范围，已自动通过。");
+            msg.setRelatedType(approvableType);
+            msg.setRelatedId(approvableId);
+            msg.setSendChannel("push");
+            msg.setIsRead(0);
+            msg.setIsArchived(0);
+            msg.setIsImportant(0);
+            userMessageRepository.save(msg);
+        } catch (Exception e) {
+            log.warn("自动审核通过通知失败（不影响主流程）: approvableType={}, approvableId={}, err={}",
+                    approvableType, approvableId, e.getMessage());
+        }
+    }
+
+    /** 事务提交后执行（评分重算需读取已提交的审批结果） */
+    private void runAfterCommit(Runnable action) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    action.run();
+                }
+            });
+        } else {
+            action.run();
+        }
+    }
+
+    /** 自动审核后的申报快照：学期 ID 与审核版本 */
+    private record ApprovableSnapshot(Long semesterId, Integer version) {
     }
 
     private void doCreate(Long schoolId, String approvableType, String businessSubType,

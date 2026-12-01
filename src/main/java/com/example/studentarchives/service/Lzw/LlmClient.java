@@ -44,8 +44,13 @@ public class LlmClient {
                 .build();
     }
 
-    /** 一条消息（OpenAI 兼容格式） */
-    public record ChatMessage(String role, String content) {
+    /**
+     * 一条消息（OpenAI 兼容格式）。
+     * <p>
+     * content 为纯文本时传 String；带图片等多模态输入时传 content parts 列表，
+     * 形如 {@code [{"type":"text","text":"..."},{"type":"image_url","image_url":{"url":"..."}}]}。
+     */
+    public record ChatMessage(String role, Object content) {
     }
 
     /** 调用结果 */
@@ -53,18 +58,27 @@ public class LlmClient {
     }
 
     /**
-     * 非流式调用大模型。
+     * 非流式调用大模型（使用默认模型）。
      *
      * @throws IllegalStateException 未配置 Key、网络/超时/HTTP 非 2xx、响应缺失时
      */
     public ChatResult chat(List<ChatMessage> messages) {
+        return chat(messages, props.getModel());
+    }
+
+    /**
+     * 非流式调用大模型，可指定模型名（如消息带图片时切换到视觉模型）。
+     *
+     * @throws IllegalStateException 未配置 Key、网络/超时/HTTP 非 2xx、响应缺失时
+     */
+    public ChatResult chat(List<ChatMessage> messages, String modelName) {
         if (props.getApiKey() == null || props.getApiKey().isBlank()) {
             throw new IllegalStateException("未配置 LLM_API_KEY");
         }
 
         long start = System.currentTimeMillis();
         Map<String, Object> body = new LinkedHashMap<>();
-        body.put("model", props.getModel());
+        body.put("model", modelName == null || modelName.isBlank() ? props.getModel() : modelName);
         body.put("messages", messages);
         body.put("temperature", props.getTemperature());
         body.put("max_tokens", props.getMaxTokens());
@@ -119,13 +133,27 @@ public class LlmClient {
      * @throws IllegalStateException 未配置 Key、网络/超时/HTTP 非 2xx、响应为空时
      */
     public ChatResult streamChat(List<ChatMessage> messages, Consumer<String> onDelta) {
+        return streamChat(messages, props.getModel(), onDelta);
+    }
+
+    /**
+     * 流式调用大模型，可指定模型名（如消息带图片时切换到视觉模型）。
+     * <p>
+     * 请求体设置 {@code stream=true} 与 {@code stream_options.include_usage=true}，
+     * 逐行解析 SSE 的 {@code data:} 事件，取 {@code choices[0].delta.content}。
+     * GLM 的 usage 只在最后一帧返回，故在循环中持续覆盖。
+     *
+     * @param onDelta 增量回调，在调用线程（流读取线程）上执行，不可为空
+     * @throws IllegalStateException 未配置 Key、网络/超时/HTTP 非 2xx、响应为空时
+     */
+    public ChatResult streamChat(List<ChatMessage> messages, String modelName, Consumer<String> onDelta) {
         if (props.getApiKey() == null || props.getApiKey().isBlank()) {
             throw new IllegalStateException("未配置 LLM_API_KEY");
         }
 
         long start = System.currentTimeMillis();
         Map<String, Object> body = new LinkedHashMap<>();
-        body.put("model", props.getModel());
+        body.put("model", modelName == null || modelName.isBlank() ? props.getModel() : modelName);
         body.put("messages", messages);
         body.put("temperature", props.getTemperature());
         body.put("max_tokens", props.getMaxTokens());

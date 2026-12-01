@@ -586,7 +586,8 @@ public class ActivityService {
 
         return ActivityStatusResponse.builder()
                 .id(a.getId()).type("archive")
-                .status(1).statusLabel("待审批")
+                .status(a.getStatus())
+                .statusLabel(ApplyStatusEnum.of(a.getStatus()).getLabel())
                 .currentVersion(a.getAuditInfo().getCurrentVersion())
                 .submitCount(a.getAuditInfo().getSubmitCount()).build();
     }
@@ -652,7 +653,8 @@ public class ActivityService {
 
         return ActivityStatusResponse.builder()
                 .id(a.getId()).type("award")
-                .status(1).statusLabel("待审批")
+                .status(a.getStatus())
+                .statusLabel(ApplyStatusEnum.of(a.getStatus()).getLabel())
                 .currentVersion(a.getAuditInfo().getCurrentVersion())
                 .submitCount(a.getAuditInfo().getSubmitCount()).build();
     }

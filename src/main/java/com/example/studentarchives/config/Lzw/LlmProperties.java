@@ -31,6 +31,12 @@ public class LlmProperties {
     /** 模型名称 */
     private String model = "glm-4-flash";
 
+    /**
+     * 视觉模型名称：消息携带图片附件时切换到该模型（需支持 OpenAI 兼容的 image_url 输入）。
+     * 配置为空字符串时禁用图片理解，图片附件仅以文件名形式提示给模型。
+     */
+    private String visionModel = "glm-4v-flash";
+
     /** 超时时间（毫秒） */
     private int timeoutMs = 60000;
 

@@ -12,6 +12,7 @@ import com.example.studentarchives.entity.ai.AiTeacherFeedback;
 import com.example.studentarchives.entity.archive.Archive;
 import com.example.studentarchives.entity.award.AwardApplication;
 import com.example.studentarchives.entity.career.CareerPlan;
+import com.example.studentarchives.entity.file.AttachmentRelation;
 import com.example.studentarchives.entity.foundation.AwardTypeConfig;
 import com.example.studentarchives.entity.user.User;
 import com.example.studentarchives.entity.weakness.ImprovementSuggestion;
@@ -22,6 +23,7 @@ import com.example.studentarchives.enums.APICallStatusEnum;
 import com.example.studentarchives.enums.ApplyStatusEnum;
 import com.example.studentarchives.enums.ArchiveTypeEnum;
 import com.example.studentarchives.enums.AwardTypeEnum;
+import com.example.studentarchives.enums.FileStatusEnum;
 import com.example.studentarchives.exception.BusinessException;
 import com.example.studentarchives.repository.AiConversationRepository;
 import com.example.studentarchives.repository.AiGenerationLogRepository;
@@ -29,18 +31,22 @@ import com.example.studentarchives.repository.AiMessageFeedbackRepository;
 import com.example.studentarchives.repository.AiMessageRepository;
 import com.example.studentarchives.repository.AiTeacherFeedbackRepository;
 import com.example.studentarchives.repository.ArchiveRepository;
+import com.example.studentarchives.repository.AttachmentRelationRepository;
 import com.example.studentarchives.repository.AwardApplicationRepository;
 import com.example.studentarchives.repository.AwardTypeConfigRepository;
 import com.example.studentarchives.repository.CareerPlanRepository;
 import com.example.studentarchives.repository.ImprovementSuggestionRepository;
 import com.example.studentarchives.repository.UserRepository;
 import com.example.studentarchives.repository.WeaknessAnalysisRepository;
+import com.example.studentarchives.service.Fmy.OssFileService;
 import com.example.studentarchives.service.common.GuideAssembler;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.text.PDFTextStripper;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -49,6 +55,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -105,6 +112,14 @@ public class AiConversationService {
     /** 学生端消息反馈枚举 */
     private static final String FEEDBACK_USEFUL = "useful";
     private static final String FEEDBACK_USELESS = "useless";
+    /** AI 消息附件的业务关联类型（file_uploads.biz_type） */
+    private static final String BIZ_TYPE_AI_MESSAGE = "ai_message";
+    /** 单个附件注入提示词的最大字符数 */
+    private static final int ATTACHMENT_TEXT_LIMIT = 8000;
+    /** 全部附件注入提示词的总字符数上限 */
+    private static final int ATTACHMENT_TOTAL_TEXT_LIMIT = 20000;
+    /** 图片附件签名 URL 有效期（分钟），需覆盖视觉模型拉取图片的时间 */
+    private static final int ATTACHMENT_IMAGE_URL_EXPIRE_MINUTES = 30;
 
     private final AiConversationRepository conversationRepository;
     private final AiMessageRepository messageRepository;
@@ -119,6 +134,8 @@ public class AiConversationService {
     private final AwardTypeConfigRepository awardTypeConfigRepository;
     private final GuideAssembler guideAssembler;
     private final UserRepository userRepository;
+    private final AttachmentRelationRepository attachmentRelationRepository;
+    private final OssFileService ossFileService;
     private final ObjectMapper objectMapper;
     private final LlmClient llmClient;
     private final LlmProperties llmProperties;
@@ -184,6 +201,13 @@ public class AiConversationService {
                 : messageFeedbackRepository.findByUserIdAndMessageIdIn(userId, messageIds).stream()
                         .collect(Collectors.toMap(AiMessageFeedback::getMessageId, AiMessageFeedback::getFeedback));
 
+        // 消息附件（file_uploads 中 biz_type=ai_message 的记录），仅用户消息会携带
+        Map<Long, List<AttachmentRelation>> attachmentMap = messageIds.isEmpty()
+                ? Collections.emptyMap()
+                : attachmentRelationRepository.findByBizTypeAndBizIdIn(BIZ_TYPE_AI_MESSAGE, messageIds).stream()
+                        .filter(a -> a.getBizId() != null)
+                        .collect(Collectors.groupingBy(AttachmentRelation::getBizId));
+
         List<MessageItem> items = messages.stream().map(m -> {
             MessageItem item = new MessageItem();
             item.setId(m.getId());
@@ -193,6 +217,7 @@ public class AiConversationService {
             item.setTokenUsage(m.getTokenUsage());
             item.setGenerationTimeMs(m.getGenerationTimeMs());
             item.setFeedback(feedbackMap.get(m.getId()));
+            item.setAttachments(toAttachmentItems(attachmentMap.get(m.getId())));
             item.setCreatedAt(toIso(m.getCreatedAt()));
             return item;
         }).collect(Collectors.toList());
@@ -216,6 +241,7 @@ public class AiConversationService {
         if (content == null || content.isBlank()) {
             throw new BusinessException(ResultCode.PARAM_MISSING, "消息内容不能为空");
         }
+        List<AttachmentRelation> attachments = resolveAttachments(body, userId);
         LocalDateTime now = LocalDateTime.now();
 
         // 1. 写入用户消息
@@ -225,11 +251,14 @@ public class AiConversationService {
         userMsg.setContent(content);
         messageRepository.save(userMsg);
 
-        // 2. 调用 AI 生成回复（带上项目数据上下文 + 当前会话历史作为上下文）
-        List<AiMessage> history = messageRepository.findByConversationIdOrderByCreatedAtAsc(conversationId);
-        AiReply reply = buildAiReply(userId, content, history);
+        // 2. 绑定附件到用户消息（临时目录迁移至正式目录，避免被过期清理）
+        bindAttachments(attachments, userMsg.getId());
 
-        // 3. 写入助手消息
+        // 3. 调用 AI 生成回复（带上项目数据上下文 + 当前会话历史 + 附件内容作为上下文）
+        List<AiMessage> history = messageRepository.findByConversationIdOrderByCreatedAtAsc(conversationId);
+        AiReply reply = buildAiReply(userId, content, history, attachments);
+
+        // 4. 写入助手消息
         AiMessage assistantMsg = new AiMessage();
         assistantMsg.setConversationId(conversationId);
         assistantMsg.setRole(ROLE_ASSISTANT);
@@ -239,14 +268,14 @@ public class AiConversationService {
         assistantMsg.setGenerationTimeMs(reply.getGenerationTimeMs());
         messageRepository.save(assistantMsg);
 
-        // 4. 更新会话最后对话时间
+        // 5. 更新会话最后对话时间
         conv.setUpdatedAt(now);
         conversationRepository.save(conv);
 
-        // 5. 写入生成日志
+        // 6. 写入生成日志
         writeGenerationLog(userId, assistantMsg.getId(), content, reply.getContent(), reply, APICallStatusEnum.SUCCESS, null);
 
-        // 6. 组装返回
+        // 7. 组装返回
         SendMessageResponse resp = new SendMessageResponse();
         resp.setMessageId(assistantMsg.getId());
         resp.setRole(ROLE_ASSISTANT);
@@ -283,10 +312,12 @@ public class AiConversationService {
         if (content == null || content.isBlank()) {
             throw new BusinessException(ResultCode.PARAM_MISSING, "消息内容不能为空");
         }
+        // 附件归属校验在请求线程内完成，绑定与内容提取在线程池中进行
+        List<AttachmentRelation> attachments = resolveAttachments(body, userId);
 
         // 超时略大于大模型调用超时，避免 SSE 先于模型响应断开
         SseEmitter emitter = new SseEmitter((long) llmProperties.getTimeoutMs() + 10_000L);
-        aiStreamExecutor.execute(() -> doSendMessageStream(conversationId, content, userId, emitter));
+        aiStreamExecutor.execute(() -> doSendMessageStream(conversationId, content, attachments, userId, emitter));
         return emitter;
     }
 
@@ -295,7 +326,8 @@ public class AiConversationService {
      * <p>
      * 刻意不加 @Transactional：流式生成可能持续数十秒，长事务会长时间占用数据库连接。
      */
-    private void doSendMessageStream(Long conversationId, String content, Long userId, SseEmitter emitter) {
+    private void doSendMessageStream(Long conversationId, String content,
+                                     List<AttachmentRelation> attachments, Long userId, SseEmitter emitter) {
         try {
             // 1. 写入用户消息
             AiMessage userMsg = new AiMessage();
@@ -304,15 +336,21 @@ public class AiConversationService {
             userMsg.setContent(content);
             messageRepository.save(userMsg);
 
+            // 2. 绑定附件到用户消息（临时目录迁移至正式目录，避免被过期清理）
+            bindAttachments(attachments, userMsg.getId());
+
             sendSseEvent(emitter, Map.of("type", "start", "conversationId", conversationId));
 
-            // 2. 组装完整提示词并流式调用大模型
+            // 3. 组装完整提示词并流式调用大模型
             List<AiMessage> history = messageRepository.findByConversationIdOrderByCreatedAtAsc(conversationId);
-            List<LlmClient.ChatMessage> messages = buildChatMessages(userId, content, history);
+            boolean hasImages = hasImageAttachments(attachments);
+            List<LlmClient.ChatMessage> messages =
+                    buildChatMessages(userId, content, history, attachments);
+            String model = hasImages ? llmProperties.getVisionModel() : llmProperties.getModel();
 
             LlmClient.ChatResult result;
             try {
-                result = llmClient.streamChat(messages, delta -> {
+                result = llmClient.streamChat(messages, model, delta -> {
                     sendSseEvent(emitter, Map.of("type", "delta", "content", delta));
                 });
             } catch (Exception e) {
@@ -322,7 +360,7 @@ public class AiConversationService {
                 return;
             }
 
-            // 3. 落库助手消息
+            // 4. 落库助手消息
             AiMessage assistantMsg = new AiMessage();
             assistantMsg.setConversationId(conversationId);
             assistantMsg.setRole(ROLE_ASSISTANT);
@@ -332,13 +370,13 @@ public class AiConversationService {
             assistantMsg.setGenerationTimeMs((int) result.generationTimeMs());
             messageRepository.save(assistantMsg);
 
-            // 4. 更新会话最后对话时间
+            // 5. 更新会话最后对话时间
             conversationRepository.findById(conversationId).ifPresent(c -> {
                 c.setUpdatedAt(LocalDateTime.now());
                 conversationRepository.save(c);
             });
 
-            // 5. 写入生成日志
+            // 6. 写入生成日志
             AiReply reply = new AiReply();
             reply.setContent(result.content());
             reply.setModelName(result.model());
@@ -347,7 +385,7 @@ public class AiConversationService {
             writeGenerationLog(userId, assistantMsg.getId(), content, result.content(), reply,
                     APICallStatusEnum.SUCCESS, null);
 
-            // 6. 推送结束事件
+            // 7. 推送结束事件
             Map<String, Object> done = new LinkedHashMap<>();
             done.put("type", "done");
             done.put("messageId", assistantMsg.getId());
@@ -411,7 +449,7 @@ public class AiConversationService {
         if (prompt == null) {
             prompt = original.getContent();
         }
-        AiReply reply = buildAiReply(userId, prompt, history);
+        AiReply reply = buildAiReply(userId, prompt, history, Collections.emptyList());
         LocalDateTime now = LocalDateTime.now();
 
         AiMessage newMsg = new AiMessage();
@@ -583,8 +621,13 @@ public class AiConversationService {
 
     /**
      * 组装发给大模型的消息序列：系统提示词 + 项目数据上下文 + 最近历史消息。
+     * <p>
+     * 当前问题（history 最后一条用户消息）会携带附件内容：文本类附件提取正文拼入提示词，
+     * 图片附件组装为 OpenAI 多模态 content parts（由视觉模型处理）。
      */
-    private List<LlmClient.ChatMessage> buildChatMessages(Long userId, String question, List<AiMessage> history) {
+    private List<LlmClient.ChatMessage> buildChatMessages(Long userId, String question,
+                                                          List<AiMessage> history,
+                                                          List<AttachmentRelation> attachments) {
         List<LlmClient.ChatMessage> messages = new ArrayList<>();
         messages.add(new LlmClient.ChatMessage(ROLE_SYSTEM, SYSTEM_PROMPT));
 
@@ -595,23 +638,49 @@ public class AiConversationService {
         }
 
         int from = Math.max(0, history.size() - HISTORY_LIMIT);
-        for (int i = from; i < history.size(); i++) {
-            AiMessage m = history.get(i);
+        List<AiMessage> recent = history.subList(from, history.size());
+        // 历史最后一条即当前刚写入的用户消息，附件内容随本轮消息一并组装，避免重复
+        boolean dropLastUserTurn = !recent.isEmpty() && ROLE_USER.equals(recent.get(recent.size() - 1).getRole());
+        int end = dropLastUserTurn ? recent.size() - 1 : recent.size();
+        for (int i = 0; i < end; i++) {
+            AiMessage m = recent.get(i);
             if (m.getRole() == null || m.getContent() == null || m.getContent().isBlank()) {
                 continue;
             }
             messages.add(new LlmClient.ChatMessage(m.getRole(), m.getContent()));
         }
+        messages.add(buildUserTurn(question, attachments));
         return messages;
+    }
+
+    /**
+     * 组装当前用户轮消息：文本 + 附件内容；带图片附件时使用多模态 content parts。
+     */
+    private LlmClient.ChatMessage buildUserTurn(String question, List<AttachmentRelation> attachments) {
+        String attachmentText = extractAttachmentText(attachments);
+        String text = attachmentText.isEmpty() ? question : question + "\n\n" + attachmentText;
+
+        List<String> imageUrls = imageAttachmentUrls(attachments);
+        if (imageUrls.isEmpty()) {
+            return new LlmClient.ChatMessage(ROLE_USER, text);
+        }
+        List<Map<String, Object>> parts = new ArrayList<>();
+        parts.add(Map.of("type", "text", "text", text));
+        for (String url : imageUrls) {
+            parts.add(Map.of("type", "image_url", "image_url", Map.of("url", url)));
+        }
+        return new LlmClient.ChatMessage(ROLE_USER, parts);
     }
 
     /**
      * 非流式调用大模型：复用 {@link #buildChatMessages} 组装提示词；失败时返回兜底话术。
      */
-    private AiReply buildAiReply(Long userId, String question, List<AiMessage> history) {
-        List<LlmClient.ChatMessage> messages = buildChatMessages(userId, question, history);
+    private AiReply buildAiReply(Long userId, String question, List<AiMessage> history,
+                                 List<AttachmentRelation> attachments) {
+        List<LlmClient.ChatMessage> messages = buildChatMessages(userId, question, history, attachments);
+        String model = hasImageAttachments(attachments) ? llmProperties.getVisionModel() : llmProperties.getModel();
         try {
-            LlmClient.ChatResult result = llmClient.chat(messages);
+            LlmClient.ChatResult result = llmClient.chat(messages, model);
             AiReply reply = new AiReply();
             reply.setContent(result.content());
             reply.setModelName(result.model());
@@ -629,6 +698,173 @@ public class AiConversationService {
             reply.setGenerationTimeMs(0);
             return reply;
         }
+    }
+
+    // ==================== 消息附件处理 ====================
+
+    /**
+     * 解析并校验发送请求中的附件列表：须为当前用户上传且处于暂存状态（file_status=1）的文件。
+     */
+    private List<AttachmentRelation> resolveAttachments(SendMessageRequest body, Long userId) {
+        if (body == null || body.getAttachmentIds() == null || body.getAttachmentIds().isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<AttachmentRelation> attachments = new ArrayList<>();
+        for (Long fileId : body.getAttachmentIds()) {
+            AttachmentRelation relation = attachmentRelationRepository.findById(fileId)
+                    .orElseThrow(() -> new BusinessException(ResultCode.PARAM_ERROR, "附件不存在: " + fileId));
+            if (!userId.equals(relation.getUserId())) {
+                throw new BusinessException(ResultCode.FORBIDDEN, "无权使用该附件: " + fileId);
+            }
+            if (relation.getFileStatus() == null
+                    || relation.getFileStatus() != FileStatusEnum.TEMP.getValue()) {
+                throw new BusinessException(ResultCode.PARAM_ERROR, "附件已被使用或已失效: " + fileId);
+            }
+            attachments.add(relation);
+        }
+        return attachments;
+    }
+
+    /**
+     * 将附件绑定到用户消息：OSS 临时目录迁移至正式目录，file_status 置为已绑定。
+     */
+    private void bindAttachments(List<AttachmentRelation> attachments, Long messageId) {
+        for (AttachmentRelation attachment : attachments) {
+            try {
+                String permanentPath = ossFileService.moveToPermanent(
+                        attachment.getFilePath(), BIZ_TYPE_AI_MESSAGE, attachment.getFileCategory());
+                attachment.setFilePath(permanentPath);
+            } catch (Exception e) {
+                log.warn("AI 消息附件迁移正式目录失败，保留临时路径: fileId={}, path={}",
+                        attachment.getId(), attachment.getFilePath(), e);
+            }
+            attachment.setBizType(BIZ_TYPE_AI_MESSAGE);
+            attachment.setBizId(messageId);
+            attachment.setFileStatus(FileStatusEnum.BOUND.getValue());
+            attachment.setTempExpireAt(null);
+            attachmentRelationRepository.save(attachment);
+        }
+    }
+
+    /** 是否携带图片附件 */
+    private boolean hasImageAttachments(List<AttachmentRelation> attachments) {
+        return attachments != null && attachments.stream().anyMatch(this::isImageAttachment);
+    }
+
+    private boolean isImageAttachment(AttachmentRelation attachment) {
+        return attachment.getMimeType() != null && attachment.getMimeType().startsWith("image/");
+    }
+
+    /**
+     * 图片附件的可访问签名 URL 列表；未配置视觉模型时返回空列表（图片仅以文件名提示）。
+     */
+    private List<String> imageAttachmentUrls(List<AttachmentRelation> attachments) {
+        String visionModel = llmProperties.getVisionModel();
+        if (visionModel == null || visionModel.isBlank() || attachments == null) {
+            return Collections.emptyList();
+        }
+        return attachments.stream()
+                .filter(this::isImageAttachment)
+                .map(a -> ossFileService.generatePresignedUrl(
+                        a.getFilePath(), ATTACHMENT_IMAGE_URL_EXPIRE_MINUTES))
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * 提取文本类附件（纯文本 / JSON / PDF）的内容，拼装为可注入提示词的文本块；
+     * 图片与其他二进制类型仅列出文件名。各附件截断至 {@link #ATTACHMENT_TEXT_LIMIT} 字符，
+     * 总量截断至 {@link #ATTACHMENT_TOTAL_TEXT_LIMIT} 字符。
+     */
+    private String extractAttachmentText(List<AttachmentRelation> attachments) {
+        if (attachments == null || attachments.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        int totalBudget = ATTACHMENT_TOTAL_TEXT_LIMIT;
+        for (AttachmentRelation attachment : attachments) {
+            if (isImageAttachment(attachment)) {
+                sb.append("【图片附件】").append(safeName(attachment)).append('\n');
+                continue;
+            }
+            String content = readAttachmentText(attachment);
+            if (content == null) {
+                sb.append("【附件】").append(safeName(attachment))
+                        .append("（该类型暂不支持解析内容）\n");
+                continue;
+            }
+            if (content.length() > ATTACHMENT_TEXT_LIMIT) {
+                content = content.substring(0, ATTACHMENT_TEXT_LIMIT) + "\n…（内容过长已截断）";
+            }
+            sb.append("【附件内容：").append(safeName(attachment)).append("】\n")
+                    .append(content).append('\n');
+            totalBudget -= content.length();
+            if (totalBudget <= 0) {
+                sb.append("…（附件内容过多，其余附件已省略）\n");
+                break;
+            }
+        }
+        return sb.toString().stripTrailing();
+    }
+
+    /**
+     * 读取单个附件的可解析文本内容：纯文本/JSON 直接按 UTF-8 读取，
+     * PDF 用 PDFBox 抽取正文；不可解析或读取失败返回 null。
+     */
+    private String readAttachmentText(AttachmentRelation attachment) {
+        String mime = attachment.getMimeType();
+        if (mime == null) {
+            return null;
+        }
+        boolean textLike = mime.startsWith("text/") || "application/json".equals(mime);
+        boolean pdf = "application/pdf".equals(mime);
+        if (!textLike && !pdf) {
+            return null;
+        }
+        byte[] data;
+        try {
+            data = ossFileService.readObject(attachment.getFilePath());
+        } catch (Exception e) {
+            log.warn("AI 消息附件读取失败: fileId={}, path={}", attachment.getId(), attachment.getFilePath(), e);
+            return null;
+        }
+        if (data == null || data.length == 0) {
+            return null;
+        }
+        if (textLike) {
+            return new String(data, StandardCharsets.UTF_8);
+        }
+        try (PDDocument document = PDDocument.load(data)) {
+            return new PDFTextStripper().getText(document);
+        } catch (Exception e) {
+            log.warn("AI 消息 PDF 附件解析失败: fileId={}", attachment.getId(), e);
+            return null;
+        }
+    }
+
+    private String safeName(AttachmentRelation attachment) {
+        return attachment.getOriginalName() != null ? attachment.getOriginalName() : "未命名文件";
+    }
+
+    /**
+     * 转换消息附件为对外展示 DTO，附带签名访问 URL。
+     */
+    private List<AttachmentItem> toAttachmentItems(List<AttachmentRelation> attachments) {
+        if (attachments == null || attachments.isEmpty()) {
+            return null;
+        }
+        return attachments.stream().map(a -> {
+            AttachmentItem item = new AttachmentItem();
+            item.setFileId(a.getId());
+            item.setFileName(a.getOriginalName());
+            item.setMimeType(a.getMimeType());
+            item.setFileSize(a.getFileSize());
+            try {
+                item.setFileUrl(ossFileService.getFileUrl(a.getFilePath(), a.getOriginalName()));
+            } catch (Exception e) {
+                log.warn("AI 消息附件签名 URL 生成失败: fileId={}", a.getId(), e);
+            }
+            return item;
+        }).collect(Collectors.toList());
     }
 
     // ==================== 项目数据上下文构建 ====================
@@ -906,6 +1142,8 @@ public class AiConversationService {
     @Data
     public static class SendMessageRequest {
         private String content;
+        /** 随消息发送的附件文件 ID 列表（先经 POST /common/upload 上传得到的 fileId） */
+        private List<Long> attachmentIds;
     }
 
     // ==================== 内嵌 POJO：响应体 ====================
@@ -944,7 +1182,18 @@ public class AiConversationService {
         private Integer tokenUsage;
         private Integer generationTimeMs;
         private String feedback;
+        private List<AttachmentItem> attachments;
         private String createdAt;
+    }
+
+    /** 消息附件信息（file_uploads 记录的对外展示形态） */
+    @Data
+    public static class AttachmentItem {
+        private Long fileId;
+        private String fileName;
+        private String fileUrl;
+        private String mimeType;
+        private Long fileSize;
     }
 
     @Data
