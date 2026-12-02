@@ -2,6 +2,8 @@ package com.example.studentarchives.service.Lzw;
 
 import com.example.studentarchives.common.PageParam;
 import com.example.studentarchives.common.PageResult;
+import com.example.studentarchives.common.ResultCode;
+import com.example.studentarchives.dto.Lzw.activity.response.ActivityDetailResponse;
 import com.example.studentarchives.entity.archive.Archive;
 import com.example.studentarchives.entity.award.AwardApplication;
 import com.example.studentarchives.entity.career.CareerPlan;
@@ -9,6 +11,7 @@ import com.example.studentarchives.entity.approval.PendingApproval;
 import com.example.studentarchives.entity.log.AuditLog;
 import com.example.studentarchives.entity.user.User;
 import com.example.studentarchives.enums.AuditActionEnum;
+import com.example.studentarchives.exception.BusinessException;
 import com.example.studentarchives.repository.ArchiveRepository;
 import com.example.studentarchives.repository.AuditLogRepository;
 import com.example.studentarchives.repository.AwardApplicationRepository;
@@ -17,6 +20,7 @@ import com.example.studentarchives.repository.PendingApprovalRepository;
 import com.example.studentarchives.repository.UserRepository;
 import com.example.studentarchives.service.common.AdminAuthService;
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.Builder;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
@@ -34,6 +38,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -61,6 +66,7 @@ public class AuditHistoryService {
     private final UserRepository userRepository;
     private final PendingApprovalRepository pendingApprovalRepository;
     private final AdminAuthService adminAuthService;
+    private final ObjectMapper objectMapper;
 
     /**
      * 获取审核记录（GET /teacher/audits/history）
@@ -209,6 +215,8 @@ public class AuditHistoryService {
                     .type(typeCode)
                     .archiveType(info != null ? info.archiveType() : null)
                     .title(info != null ? info.title() : null)
+                    .studentId(info != null ? info.userId() : null)
+                    .approvableId(l.getAuditableId())
                     .studentName(studentName)
                     .studentNo(studentNo)
                     .auditorId(l.getAuditorId())
@@ -316,7 +324,50 @@ public class AuditHistoryService {
         return list.stream().collect(Collectors.toMap(keyFn, t -> t, (a, b) -> a));
     }
 
+    /**
+     * 获取某条审核记录对应的申报快照（GET /teacher/audits/history/{auditId}/snapshot）。
+     * <p>
+     * 快照在审核动作发生时写入 audit_logs.snapshot_json，按当时版本返回；
+     * 历史数据没有快照时返回 {@code snapshotAvailable=false}，由前端决定回退方式。
+     */
+    public HistorySnapshot getSnapshot(Long teacherId, Long auditId) {
+        AuditLog logEntry = auditLogRepository.findById(auditId)
+                .orElseThrow(() -> new BusinessException(ResultCode.DATA_NOT_EXIST, "审核记录不存在"));
+        if (!Objects.equals(logEntry.getAuditorId(), teacherId) && !isAdmin(teacherId)) {
+            throw new BusinessException(ResultCode.FORBIDDEN, "无权查看该审核记录");
+        }
+
+        ActivityDetailResponse detail = null;
+        boolean available = false;
+        if (logEntry.getSnapshotJson() != null && !logEntry.getSnapshotJson().isBlank()) {
+            try {
+                detail = objectMapper.readValue(logEntry.getSnapshotJson(), ActivityDetailResponse.class);
+                available = true;
+            } catch (Exception e) {
+                log.warn("审核历史快照解析失败: auditId={}, err={}", auditId, e.getMessage());
+            }
+        }
+        return HistorySnapshot.builder()
+                .snapshotAvailable(available)
+                .snapshotAt(format(logEntry.getCreatedAt()))
+                .detail(detail)
+                .build();
+    }
+
     // ==================== 响应 DTO ====================
+
+    /** 5.2 审核历史快照 */
+    @Data
+    @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class HistorySnapshot {
+        /** 是否存在审核时快照；false 表示该记录产生于快照功能上线前 */
+        private boolean snapshotAvailable;
+        /** 审核动作发生时间（ISO 8601） */
+        private String snapshotAt;
+        /** 审核时的申报详情；无快照时为 null */
+        private ActivityDetailResponse detail;
+    }
 
     /** 5.1 列表项 */
     @Data
@@ -331,6 +382,10 @@ public class AuditHistoryService {
         private String title;
         private String studentName;
         private String studentNo;
+        /** 学生用户 ID（审核记录打开申报详情用） */
+        private Long studentId;
+        /** 申报主键（审核记录打开申报详情用） */
+        private Long approvableId;
         /** 审核人用户 ID（管理员查看全量记录时用于区分审核人） */
         private Long auditorId;
         /** 审核人姓名 */

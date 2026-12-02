@@ -3,6 +3,7 @@ package com.example.studentarchives.controller.Lzw;
 import com.example.studentarchives.common.ApiResult;
 import com.example.studentarchives.common.PageParam;
 import com.example.studentarchives.common.PageResult;
+import com.example.studentarchives.dto.Lzw.activity.response.ActivityDetailResponse;
 import com.example.studentarchives.dto.Lzw.activity.response.ActivityListItemResponse;
 import com.example.studentarchives.service.Lzw.StudentManageService;
 import com.example.studentarchives.service.Lzw.StudentManageService.StudentItem;
@@ -60,5 +61,19 @@ public class TeacherStudentManageController {
                 .build();
         return ApiResult.success(studentManageService.listActivities(userId, studentId,
                 type, status, semesterId, pageParam));
+    }
+
+    /**
+     * 获取学生单条申报详情（GET /teacher/students/{studentId}/activities/{type}/{activityId}）。
+     *
+     * @param type 记录类型：archive / award / career_plan
+     */
+    @GetMapping("/students/{studentId}/activities/{type}/{activityId}")
+    public ApiResult<ActivityDetailResponse> getActivityDetail(
+            @AuthenticationPrincipal Long userId,
+            @PathVariable Long studentId,
+            @PathVariable String type,
+            @PathVariable Long activityId) {
+        return ApiResult.success(studentManageService.getActivityDetail(userId, studentId, type, activityId));
     }
 }

@@ -15,6 +15,7 @@ import com.example.studentarchives.service.Lzw.AuditTaskService.RejectResult;
 import com.example.studentarchives.service.Lzw.AuditTaskService.RejectTemplateItem;
 import com.example.studentarchives.service.Lzw.AuditTaskService.RevokeRequest;
 import com.example.studentarchives.service.Lzw.AuditTaskService.RevokeResult;
+import com.example.studentarchives.service.Lzw.AuditTaskService.TransferCandidateItem;
 import com.example.studentarchives.service.Lzw.AuditTaskService.TransferRequest;
 import com.example.studentarchives.service.Lzw.AuditTaskService.TransferResult;
 import lombok.RequiredArgsConstructor;
@@ -129,6 +130,27 @@ public class TeacherAuditController {
     }
 
     // ==================== 4.8 转交待审核任务 ====================
+
+    /**
+     * 转交候选人（GET /teacher/audits/{taskId}/transfer-candidates）
+     */
+    @GetMapping("/{taskId}/transfer-candidates")
+    public ApiResult<List<TransferCandidateItem>> transferCandidates(
+            @AuthenticationPrincipal Long userId,
+            @PathVariable Long taskId) {
+        return ApiResult.success(auditTaskService.listTransferCandidates(userId, taskId));
+    }
+
+    /**
+     * 指定下一审批人的候选人（GET /teacher/audits/{taskId}/next-auditor-candidates）。
+     * 仅在当前步骤允许指定且存在下一步骤时返回；按下一步骤角色/范围解析。
+     */
+    @GetMapping("/{taskId}/next-auditor-candidates")
+    public ApiResult<List<TransferCandidateItem>> nextAuditorCandidates(
+            @AuthenticationPrincipal Long userId,
+            @PathVariable Long taskId) {
+        return ApiResult.success(auditTaskService.listNextAuditorCandidates(userId, taskId));
+    }
 
     @PostMapping("/{taskId}/transfer")
     public ApiResult<TransferResult> transfer(

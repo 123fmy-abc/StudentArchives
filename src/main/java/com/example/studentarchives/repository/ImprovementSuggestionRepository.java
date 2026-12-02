@@ -15,4 +15,7 @@ public interface ImprovementSuggestionRepository extends JpaRepository<Improveme
     List<ImprovementSuggestion> findByWeaknessId(Long weaknessId);
 
     List<ImprovementSuggestion> findByWeaknessIdIn(List<Long> weaknessIds);
+
+    /** 学生端查看自己收到的全部建议（含未关联短板的教师建议） */
+    List<ImprovementSuggestion> findByUserIdOrderByCreatedAtDesc(Long userId);
 }

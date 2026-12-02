@@ -157,7 +157,7 @@ public class ApplicationService {
         bindFiles(req.getEvidenceFileIds(), userId, archive.getId());
         writeArchiveVersion(archive, userId);
         writeFormSnapshot(template, schoolId, ArchiveTypeEnum.ACADEMIC_COMPETITION.getValue(), archive.getId(), req, userId);
-        generatePendingApprovalIfSubmitted(archive);
+        approvalSubmitService.createApprovalTaskForArchive(archive);
 
         return buildResponse(archive);
     }
@@ -204,7 +204,7 @@ public class ApplicationService {
         bindFiles(req.getEvidenceFileIds(), userId, archive.getId());
         writeArchiveVersion(archive, userId);
         writeFormSnapshot(template, schoolId, ArchiveTypeEnum.SCHOLARSHIP.getValue(), archive.getId(), req, userId);
-        generatePendingApprovalIfSubmitted(archive);
+        approvalSubmitService.createApprovalTaskForArchive(archive);
 
         return buildResponse(archive);
     }
@@ -253,7 +253,7 @@ public class ApplicationService {
         bindFiles(req.getEvidenceFileIds(), userId, archive.getId());
         writeArchiveVersion(archive, userId);
         writeFormSnapshot(template, schoolId, ArchiveTypeEnum.INNOVATION_ENTREPRENEURSHIP.getValue(), archive.getId(), req, userId);
-        generatePendingApprovalIfSubmitted(archive);
+        approvalSubmitService.createApprovalTaskForArchive(archive);
 
         return buildResponse(archive);
     }
@@ -306,7 +306,7 @@ public class ApplicationService {
         bindFiles(req.getEvidenceFileIds(), userId, archive.getId());
         writeArchiveVersion(archive, userId);
         writeFormSnapshot(template, schoolId, ArchiveTypeEnum.ACADEMIC_RESEARCH.getValue(), archive.getId(), req, userId);
-        generatePendingApprovalIfSubmitted(archive);
+        approvalSubmitService.createApprovalTaskForArchive(archive);
 
         return buildResponse(archive);
     }
@@ -354,7 +354,7 @@ public class ApplicationService {
         bindFiles(req.getEvidenceFileIds(), userId, archive.getId());
         writeArchiveVersion(archive, userId);
         writeFormSnapshot(template, schoolId, ArchiveTypeEnum.HONOR_CERTIFICATE.getValue(), archive.getId(), req, userId);
-        generatePendingApprovalIfSubmitted(archive);
+        approvalSubmitService.createApprovalTaskForArchive(archive);
 
         return buildResponse(archive);
     }
@@ -412,7 +412,7 @@ public class ApplicationService {
         bindFiles(req.getEvidenceFileIds(), userId, archive.getId());
         writeArchiveVersion(archive, userId);
         writeFormSnapshot(template, schoolId, ArchiveTypeEnum.INTERNSHIP.getValue(), archive.getId(), req, userId);
-        generatePendingApprovalIfSubmitted(archive);
+        approvalSubmitService.createApprovalTaskForArchive(archive);
 
         return buildResponse(archive);
     }
@@ -470,7 +470,7 @@ public class ApplicationService {
         bindFiles(req.getEvidenceFileIds(), userId, archive.getId());
         writeArchiveVersion(archive, userId);
         writeFormSnapshot(template, schoolId, ArchiveTypeEnum.ORGANIZATION.getValue(), archive.getId(), req, userId);
-        generatePendingApprovalIfSubmitted(archive);
+        approvalSubmitService.createApprovalTaskForArchive(archive);
 
         return buildResponse(archive);
     }
@@ -520,7 +520,7 @@ public class ApplicationService {
         bindFiles(req.getEvidenceFileIds(), userId, archive.getId());
         writeArchiveVersion(archive, userId);
         writeFormSnapshot(template, schoolId, ArchiveTypeEnum.TRAINING_PROJECT.getValue(), archive.getId(), req, userId);
-        generatePendingApprovalIfSubmitted(archive);
+        approvalSubmitService.createApprovalTaskForArchive(archive);
 
         return buildResponse(archive);
     }
@@ -581,7 +581,7 @@ public class ApplicationService {
         bindFiles(req.getEvidenceFileIds(), userId, archive.getId());
         writeArchiveVersion(archive, userId);
         writeFormSnapshot(template, schoolId, ArchiveTypeEnum.SOCIAL_PRACTICE.getValue(), archive.getId(), req, userId);
-        generatePendingApprovalIfSubmitted(archive);
+        approvalSubmitService.createApprovalTaskForArchive(archive);
 
         return buildResponse(archive);
     }
@@ -631,7 +631,7 @@ public class ApplicationService {
         bindFiles(req.getEvidenceFileIds(), userId, archive.getId());
         writeArchiveVersion(archive, userId);
         writeFormSnapshot(template, schoolId, ArchiveTypeEnum.BOOK_REVIEW.getValue(), archive.getId(), req, userId);
-        generatePendingApprovalIfSubmitted(archive);
+        approvalSubmitService.createApprovalTaskForArchive(archive);
 
         return buildResponse(archive);
     }
@@ -717,7 +717,7 @@ public class ApplicationService {
             audit.setCurrentVersion(audit.getCurrentVersion() != null ? audit.getCurrentVersion() + 1 : 1);
             audit.setSubmitCount(audit.getSubmitCount() != null ? audit.getSubmitCount() + 1 : 1);
             archive = archiveRepository.save(archive);
-            generatePendingApprovalIfSubmitted(archive);
+            approvalSubmitService.createApprovalTaskForArchive(archive);
             return AutosaveResponse.builder()
                     .archiveId(archive.getId())
                     .status(archive.getStatus())
@@ -929,7 +929,7 @@ public class ApplicationService {
                 ? toLongList(body.get("evidenceFileIds"))
                 : Collections.emptyList(), userId, original.getId());
         writeArchiveVersion(original, userId);
-        generatePendingApprovalIfSubmitted(original);
+        approvalSubmitService.createApprovalTaskForArchive(original);
 
         return buildResponse(original);
     }
@@ -1006,7 +1006,7 @@ public class ApplicationService {
         bindFiles(toLongList(extFields.get("evidenceFileIds")), userId, archive.getId());
         writeArchiveVersion(archive, userId);
         writeFormSnapshot(template, archive.getSchoolId(), archiveType, archive.getId(), req, userId);
-        generatePendingApprovalIfSubmitted(archive);
+        approvalSubmitService.createApprovalTaskForArchive(archive);
 
         return buildResponse(archive);
     }
@@ -1458,24 +1458,6 @@ public class ApplicationService {
             throw new BusinessException(ResultCode.OPERATION_FAILED, "表单快照序列化失败");
         }
         formSubmissionSnapshotRepository.save(s);
-    }
-
-    /**
-     * 提交后生成教师端待审核任务（与业务提交同一事务，失败使提交回滚）。
-     * 仅当申报状态为待审批(1)时触发；草稿(0)不触发。
-     */
-    private void generatePendingApprovalIfSubmitted(Archive archive) {
-        if (archive.getStatus() == null || archive.getStatus() != ApplyStatusEnum.PENDING.getValue()) {
-            return;
-        }
-        User user = loadUser(archive.getUserId());
-        ArchiveTypeEnum typeEnum = ArchiveTypeEnum.of(archive.getArchiveType());
-        String categoryLabel = typeEnum != null ? typeEnum.getLabel() : archive.getArchiveType();
-        LocalDateTime submittedAt = archive.getAuditInfo() != null ? archive.getAuditInfo().getSubmittedAt() : null;
-        approvalSubmitService.createOnSubmit(
-                archive.getSchoolId(), "Archive", archive.getArchiveType(), archive.getId(),
-                archive.getUserId(), user.getName(), user.getUserNo(), archive.getTitle(),
-                categoryLabel, submittedAt);
     }
 
     @SuppressWarnings("unchecked")

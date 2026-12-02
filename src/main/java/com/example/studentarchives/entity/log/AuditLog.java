@@ -42,4 +42,9 @@ public class AuditLog extends BaseEntityNoUpdate {
 
     @Column(name = "is_deletable", nullable = false, columnDefinition = "TINYINT")
     private Integer isDeletable;
+
+    /** 审核动作发生时的申报详情快照（ActivityDetailResponse JSON），用于按当时版本回看 */
+    @Lob
+    @Column(name = "snapshot_json", columnDefinition = "LONGTEXT")
+    private String snapshotJson;
 }

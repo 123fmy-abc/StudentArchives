@@ -17,9 +17,11 @@ import com.example.studentarchives.dto.Fmy.profile.response.ProfileInfoResponse;
 import com.example.studentarchives.dto.Fmy.profile.response.ScoreDetailResponse;
 import com.example.studentarchives.dto.Fmy.profile.response.ScoreListResponse;
 import com.example.studentarchives.dto.Fmy.profile.response.SelfEvaluationResponse;
+import com.example.studentarchives.dto.Fmy.weakness.response.StudentImprovementSuggestionResponse;
 import com.example.studentarchives.service.Fmy.ProfileExportService;
 import com.example.studentarchives.service.Fmy.ProfileService;
 import com.example.studentarchives.service.Fmy.ResumeExportService;
+import com.example.studentarchives.service.Fmy.TeacherImprovementSuggestionService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -33,6 +35,8 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+
+import java.util.List;
 
 /**
  * 个人中心控制器
@@ -49,6 +53,7 @@ public class ProfileController {
     private final ProfileService profileService;
     private final ProfileExportService profileExportService;
     private final ResumeExportService resumeExportService;
+    private final TeacherImprovementSuggestionService teacherImprovementSuggestionService;
 
     /**
      * 获取个人档案信息
@@ -63,6 +68,21 @@ public class ProfileController {
     public ApiResult<ProfileInfoResponse> getProfileInfo(@AuthenticationPrincipal Long userId) {
         ProfileInfoResponse response = profileService.getProfileInfo(userId);
         return ApiResult.success(response);
+    }
+
+    /**
+     * 获取本人收到的教师改进建议。
+     * <p>
+     * 返回全部「教师建议」记录（含未关联短板的建议），供个人中心展示，
+     * 避免教师端提交的建议在学生端无入口可见。
+     *
+     * @param userId 当前登录用户 ID（由 JWT 过滤器注入）
+     * @return 教师改进建议列表（按创建时间倒序）
+     */
+    @GetMapping("/improvement-suggestions")
+    public ApiResult<List<StudentImprovementSuggestionResponse>> listImprovementSuggestions(
+            @AuthenticationPrincipal Long userId) {
+        return ApiResult.success(teacherImprovementSuggestionService.listForStudent(userId));
     }
 
     /**

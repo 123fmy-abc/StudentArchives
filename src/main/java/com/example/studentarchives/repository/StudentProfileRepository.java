@@ -39,6 +39,26 @@ public interface StudentProfileRepository extends JpaRepository<StudentProfile, 
     List<Object[]> countGroupedByClassIdIn(@Param("classIds") Collection<Long> classIds);
 
     /**
+     * 按班级批量统计「可接收通知」的学生人数。
+     * <p>
+     * 排除已毕业（student_status='graduated'）与停用账号（users.status<>1），
+     * 与 {@link #findNotificationRecipientIdsByClassId} 口径一致。返回 Object[]{classId, count}。
+     */
+    @Query("SELECT sp.classId, COUNT(sp) FROM StudentProfile sp WHERE sp.classId IN :classIds "
+            + "AND (sp.studentStatus IS NULL OR sp.studentStatus <> 'graduated') "
+            + "AND sp.userId IN (SELECT u.id FROM User u WHERE u.status = 1) "
+            + "GROUP BY sp.classId")
+    List<Object[]> countNotificationRecipientsByClassIdIn(@Param("classIds") Collection<Long> classIds);
+
+    /**
+     * 班级下「可接收通知」的学生 userId：排除已毕业与停用账号。
+     */
+    @Query("SELECT sp.userId FROM StudentProfile sp WHERE sp.classId = :classId "
+            + "AND (sp.studentStatus IS NULL OR sp.studentStatus <> 'graduated') "
+            + "AND sp.userId IN (SELECT u.id FROM User u WHERE u.status = 1)")
+    List<Long> findNotificationRecipientIdsByClassId(@Param("classId") Long classId);
+
+    /**
      * 查询某学校下全部学生（评分重算 targetType=4 全量 / targetType=3 指定学期时使用）。
      * 学生归属学校由 users.school_id 决定。
      */

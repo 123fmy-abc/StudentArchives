@@ -681,7 +681,7 @@ public class AdminArchiveService {
     /** 构建档案类型扩展表字段映射（含字典标签），附加佐证文件 */
     private Map<String, Object> buildDetail(Archive a) {
         Map<String, Object> detail = new LinkedHashMap<>();
-        String type = a.getArchiveType();
+        String type = ArchiveTypeEnum.normalizeAlias(a.getArchiveType());
         if (type == null) {
             return detail;
         }

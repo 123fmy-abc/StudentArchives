@@ -250,6 +250,84 @@ public class TeacherScopeValidator {
     }
 
     /**
+     * 返回教师在授权范围内可触达的全部班级 ID（班级批量通知选择器使用）。
+     * <p>
+     * 口径与 {@link #authorizedStudentIds} 一致：admin / 学校级授权返回本校全部班级；
+     * 学院 / 专业 / 班级按 scopeId 展开；年级按 {@code classes.grade} 匹配。
+     * 结果统一与本校班级集合求交，避免跨校串数据。
+     *
+     * @param teacherId 当前教师用户 ID
+     * @param schoolId  操作人所属学校 ID
+     * @return 可触达班级 ID 集合；空集合表示无任何授权
+     */
+    public Set<Long> authorizedClassIds(Long teacherId, Long schoolId) {
+        Set<Long> schoolClassIds = allClassIdsOfSchool(schoolId);
+        if (isAdmin(teacherId)) {
+            return schoolClassIds;
+        }
+        List<RoleScope> scopes = effectiveScopes(teacherId);
+        if (scopes.isEmpty()) {
+            return Set.of();
+        }
+        boolean schoolLevel = scopes.stream().anyMatch(s ->
+                Objects.equals(s.getScopeType(), SCOPE_SCHOOL) && Objects.equals(s.getScopeId(), schoolId));
+        if (schoolLevel) {
+            return schoolClassIds;
+        }
+        Set<Long> result = new LinkedHashSet<>();
+        for (RoleScope s : scopes) {
+            if (s.getScopeType() == null || s.getScopeId() == null) {
+                continue;
+            }
+            switch (s.getScopeType()) {
+                case SCOPE_GRADE -> result.addAll(
+                        resolveGradeClassIds(resolveGradeText(s.getScopeId()), schoolId));
+                case SCOPE_COLLEGE -> {
+                    List<Long> majorIds = majorRepository.findByCollegeIdIn(List.of(s.getScopeId())).stream()
+                            .map(Major::getId).toList();
+                    if (!majorIds.isEmpty()) {
+                        result.addAll(clazzRepository.findByMajorIdIn(majorIds).stream()
+                                .map(Clazz::getId).toList());
+                    }
+                }
+                case SCOPE_MAJOR -> result.addAll(clazzRepository.findByMajorId(s.getScopeId()).stream()
+                        .map(Clazz::getId).toList());
+                case SCOPE_CLASS -> result.add(s.getScopeId());
+                default -> {
+                    // 其他范围类型不展开为班级
+                }
+            }
+        }
+        result.retainAll(schoolClassIds);
+        return result;
+    }
+
+    /**
+     * 返回本校全部班级 ID（经 学院 → 专业 → 班级 链路限定，避免跨校）。
+     *
+     * @param schoolId 学校 ID
+     * @return 班级 ID 集合
+     */
+    public Set<Long> allClassIdsOfSchool(Long schoolId) {
+        if (schoolId == null) {
+            return Set.of();
+        }
+        List<Long> collegeIds = collegeRepository.findBySchoolId(schoolId).stream()
+                .map(College::getId).toList();
+        if (collegeIds.isEmpty()) {
+            return Set.of();
+        }
+        List<Long> majorIds = majorRepository.findByCollegeIdIn(collegeIds).stream()
+                .map(Major::getId).toList();
+        if (majorIds.isEmpty()) {
+            return Set.of();
+        }
+        return clazzRepository.findByMajorIdIn(majorIds).stream()
+                .map(Clazz::getId)
+                .collect(Collectors.toSet());
+    }
+
+    /**
      * 校验请求年级在教师授权年级内：管理员/学校级授权放行，否则必须命中某条年级授权。
      *
      * @param teacherId 当前教师用户 ID

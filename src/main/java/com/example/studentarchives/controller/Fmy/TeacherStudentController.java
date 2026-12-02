@@ -1,16 +1,28 @@
 package com.example.studentarchives.controller.Fmy;
 
 import com.example.studentarchives.common.ApiResult;
+import com.example.studentarchives.common.PageParam;
+import com.example.studentarchives.common.PageResult;
+import com.example.studentarchives.dto.Fmy.message.request.TeacherBatchNotificationRequest;
+import com.example.studentarchives.dto.Fmy.message.request.TeacherStudentNotificationRequest;
+import com.example.studentarchives.dto.Fmy.message.response.TeacherBatchNotificationResult;
+import com.example.studentarchives.dto.Fmy.message.response.TeacherNotificationClassItem;
+import com.example.studentarchives.dto.Fmy.message.response.TeacherNotificationRecordItem;
+import com.example.studentarchives.dto.Fmy.profile.request.ExportRequest;
 import com.example.studentarchives.dto.Fmy.profile.response.CareerPlanDetailResponse;
+import com.example.studentarchives.dto.Fmy.profile.response.ExportSubmitResponse;
 import com.example.studentarchives.dto.Fmy.profile.response.GrowthTimelineResponse;
 import com.example.studentarchives.dto.Fmy.profile.response.TeacherStudentProfileResponse;
 import com.example.studentarchives.dto.Fmy.profile.response.TeacherWeaknessItemResponse;
 import com.example.studentarchives.service.Fmy.TeacherStudentService;
+import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -100,5 +112,70 @@ public class TeacherStudentController {
             @AuthenticationPrincipal Long userId,
             @PathVariable Long studentId) {
         return ApiResult.success(teacherStudentService.getWeaknesses(userId, studentId));
+    }
+
+    /**
+     * 教师查看/导出学生简历（POST /teacher/students/{studentId}/resume/export）
+     * <p>
+     * 返回签名下载链接；导出任务与操作日志记在当前教师名下。
+     */
+    @PostMapping("/{studentId:[0-9]+}/resume/export")
+    public ApiResult<ExportSubmitResponse> exportStudentResume(
+            @AuthenticationPrincipal Long userId,
+            @PathVariable Long studentId,
+            @Valid @RequestBody ExportRequest request) {
+        return ApiResult.success("简历已生成",
+                teacherStudentService.exportStudentResume(userId, studentId, request));
+    }
+
+    /**
+     * 教师向学生发送站内通知（POST /teacher/students/{studentId}/notifications）
+     */
+    @PostMapping("/{studentId:[0-9]+}/notifications")
+    public ApiResult<Void> sendNotification(
+            @AuthenticationPrincipal Long userId,
+            @PathVariable Long studentId,
+            @Valid @RequestBody TeacherStudentNotificationRequest request) {
+        teacherStudentService.sendStudentNotification(userId, studentId,
+                request.getTitle(), request.getContent());
+        return ApiResult.success("通知已发送", null);
+    }
+
+    /**
+     * 获取教师可批量发送通知的班级列表（GET /teacher/students/notification-classes）
+     * <p>
+     * 仅返回 {@code role_scopes} 授权范围内的班级，附带班级人数与所属专业。
+     */
+    @GetMapping("/notification-classes")
+    public ApiResult<List<TeacherNotificationClassItem>> listNotificationClasses(
+            @AuthenticationPrincipal Long userId) {
+        return ApiResult.success(teacherStudentService.listNotificationClasses(userId));
+    }
+
+    /**
+     * 教师向授权范围内的班级批量发送站内通知（POST /teacher/students/notifications/batch）
+     */
+    @PostMapping("/notifications/batch")
+    public ApiResult<TeacherBatchNotificationResult> sendBatchNotification(
+            @AuthenticationPrincipal Long userId,
+            @Valid @RequestBody TeacherBatchNotificationRequest request) {
+        TeacherBatchNotificationResult result = teacherStudentService.sendBatchStudentNotification(
+                userId, request.getClassId(), request.getTitle(), request.getContent());
+        return ApiResult.success("通知已发送给 " + result.getRecipientCount() + " 名学生", result);
+    }
+
+    /**
+     * 教师本人的班级批量通知发送记录（GET /teacher/students/notifications/records）
+     */
+    @GetMapping("/notifications/records")
+    public ApiResult<PageResult<TeacherNotificationRecordItem>> listNotificationRecords(
+            @AuthenticationPrincipal Long userId,
+            @RequestParam(value = "page", required = false, defaultValue = "1") int page,
+            @RequestParam(value = "per_page", required = false, defaultValue = "10") int perPage) {
+        PageParam pageParam = PageParam.builder()
+                .page(Math.max(page, 1))
+                .perPage(Math.min(Math.max(perPage, 1), 50))
+                .build();
+        return ApiResult.success(teacherStudentService.listNotificationRecords(userId, pageParam));
     }
 }

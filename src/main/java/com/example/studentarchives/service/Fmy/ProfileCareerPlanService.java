@@ -247,7 +247,7 @@ public class ProfileCareerPlanService {
 
         // 提交（非草稿）后生成待审核任务（教师端「待审核任务模块」4.1）
         if (!draft) {
-            generatePendingApproval(plan, user);
+            approvalSubmitService.createApprovalTaskForCareerPlan(plan);
         }
 
         return CareerPlanCreateResponse.builder()
@@ -257,15 +257,6 @@ public class ProfileCareerPlanService {
                 .currentVersion(audit.getCurrentVersion())
                 .submitCount(audit.getSubmitCount())
                 .build();
-    }
-
-    /** 提交（非草稿）后生成待审核任务，与业务提交同一事务，失败使提交回滚。 */
-    private void generatePendingApproval(CareerPlan plan, User user) {
-        LocalDateTime submittedAt = plan.getAuditInfo() != null ? plan.getAuditInfo().getSubmittedAt() : null;
-        approvalSubmitService.createOnSubmit(
-                plan.getSchoolId(), "CareerPlan", null, plan.getId(),
-                plan.getUserId(), user.getName(), user.getUserNo(), plan.getTitle(),
-                "职业生涯规划", submittedAt);
     }
 
     // ==================== 下载（4.5） ====================

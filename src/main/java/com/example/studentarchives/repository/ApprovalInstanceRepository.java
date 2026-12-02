@@ -4,6 +4,8 @@ import com.example.studentarchives.entity.approval.ApprovalInstance;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.stereotype.Repository;
 
+import java.util.List;
+
 /**
  * 审批流程实例 Repository（对应表 approval_instances）
  * <p>
@@ -17,4 +19,8 @@ public interface ApprovalInstanceRepository extends JpaRepository<ApprovalInstan
 
     /** 是否存在引用该流程且处于指定状态的审批实例（未删除） */
     boolean existsByFlowIdAndStatus(Long flowId, Integer status);
+
+    /** 查询申报主体对应的审批实例，按 ID 倒序（最近一次提交在前） */
+    List<ApprovalInstance> findByApprovableTypeAndApprovableIdOrderByIdDesc(
+            String approvableType, Long approvableId);
 }

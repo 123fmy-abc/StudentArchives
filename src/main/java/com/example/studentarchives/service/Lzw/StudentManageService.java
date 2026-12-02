@@ -3,7 +3,9 @@ package com.example.studentarchives.service.Lzw;
 import com.example.studentarchives.common.PageParam;
 import com.example.studentarchives.common.PageResult;
 import com.example.studentarchives.dto.Lzw.activity.request.ActivityListRequest;
+import com.example.studentarchives.dto.Lzw.activity.response.ActivityDetailResponse;
 import com.example.studentarchives.dto.Lzw.activity.response.ActivityListItemResponse;
+import com.example.studentarchives.enums.ActivityTypeEnum;
 import com.example.studentarchives.entity.archive.Archive;
 import com.example.studentarchives.entity.org.Clazz;
 import com.example.studentarchives.entity.org.College;
@@ -160,9 +162,23 @@ public class StudentManageService {
         request.setType(type);
         request.setStatus(status);
         request.setSemesterId(semesterId);
+        request.setExcludeDraft(true);
         request.setPage(pageParam.getPage());
         request.setPerPage(pageParam.getPerPage());
         return activityService.list(request, studentId);
+    }
+
+    /**
+     * 获取学生单条申报详情（GET /teacher/students/{studentId}/activities/{type}/{activityId}）。
+     * <p>
+     * 先校验学生是否在教师授权范围内，再复用学生端活动详情服务；
+     * 详情服务内部仍会校验记录归属该学生，避免越权读取同校其他学生的记录。
+     */
+    public ActivityDetailResponse getActivityDetail(Long teacherId, Long studentId,
+                                                    String type, Long activityId) {
+        Long schoolId = adminAuthService.getOperatorSchoolId(teacherId);
+        scopeValidator.ensureStudentInScope(teacherId, studentId, schoolId);
+        return activityService.getDetail(ActivityTypeEnum.of(type), activityId, studentId);
     }
 
     // ==================== 私有：范围解析 ====================

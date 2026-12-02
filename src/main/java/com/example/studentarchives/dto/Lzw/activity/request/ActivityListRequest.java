@@ -34,4 +34,10 @@ public class ActivityListRequest extends PageParam {
 
     /** 搜索关键词（匹配标题） */
     private String keyword;
+
+    /**
+     * 是否排除草稿（教师端专用，默认 false）。
+     * 学生端列表需要展示自己的草稿，教师端不应看到学生尚未提交的记录。
+     */
+    private Boolean excludeDraft;
 }

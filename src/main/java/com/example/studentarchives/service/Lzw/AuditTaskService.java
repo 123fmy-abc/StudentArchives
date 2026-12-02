@@ -212,6 +212,7 @@ public class AuditTaskService {
                 .archiveType(info != null ? info.archiveType : null)
                 .approvableId(p.getApprovableId())
                 .title(p.getTitle())
+                .correctionReason(ad != null ? ad.getCorrectionReason() : null)
                 .applicant(buildApplicant(p, applicantUser, applicantInfo))
                 .baseInfo(buildBaseInfo(info, detailMap))
                 .detail(detailMap)
@@ -602,6 +603,63 @@ public class AuditTaskService {
                 .build();
     }
 
+    /**
+     * 转交候选人（GET /teacher/audits/{taskId}/transfer-candidates）。
+     * <p>
+     * 按当前待办节点的角色与数据范围解析“真正有资格接单”的教师，排除当前操作人，
+     * 避免前端用全量教师下拉、提交时却因不满足节点角色/范围被拒绝。
+     */
+    public List<TransferCandidateItem> listTransferCandidates(Long teacherId, Long taskId) {
+        Long schoolId = adminAuthService.getOperatorSchoolId(teacherId);
+        PendingApproval p = loadTask(taskId);
+        ensureTaskAccess(p, teacherId, schoolId);
+        ApprovalNode node = approvalNodeRepository.findById(p.getNodeId())
+                .orElseThrow(() -> new BusinessException(ResultCode.DATA_NOT_EXIST, "审批节点不存在"));
+        List<Long> candidateIds = approvalSubmitService.listEligibleAuditorIds(
+                node.getRoleId(), node.getScopeType(), node.getScopeId(), p.getSchoolId());
+        return toCandidateItems(candidateIds, teacherId);
+    }
+
+    /**
+     * 指定下一审批人的候选人（GET /teacher/audits/{taskId}/next-auditor-candidates）。
+     * <p>
+     * 与「转交」不同：下一审批人按<b>下一步骤</b>的角色与范围解析，
+     * 且仅在当前步骤允许指定、且确实存在下一步骤时才有候选，避免下拉可选但提交被忽略。
+     */
+    public List<TransferCandidateItem> listNextAuditorCandidates(Long teacherId, Long taskId) {
+        Long schoolId = adminAuthService.getOperatorSchoolId(teacherId);
+        PendingApproval p = loadTask(taskId);
+        ensureTaskAccess(p, teacherId, schoolId);
+        ApprovalInstance inst = approvalInstanceRepository.findById(p.getInstanceId()).orElse(null);
+        ApprovalFlowStep nextStep = resolveNextStep(inst, p.getStepNo());
+        ApprovalFlowStep currentStep = resolveStep(inst, p.getStepNo());
+        boolean designateAllowed = currentStep != null
+                && Integer.valueOf(1).equals(currentStep.getAllowDesignateNext());
+        if (nextStep == null || !designateAllowed) {
+            return Collections.emptyList();
+        }
+        List<Long> candidateIds = approvalSubmitService.listEligibleAuditorIdsForStudent(
+                nextStep.getRoleId(), nextStep.getScopeType(), p.getApplicantId(), p.getSchoolId());
+        return toCandidateItems(candidateIds, teacherId);
+    }
+
+    /** 候选人 id → 下拉项（排除操作人本人、仅启用账号、按姓名排序） */
+    private List<TransferCandidateItem> toCandidateItems(List<Long> candidateIds, Long operatorId) {
+        if (candidateIds == null || candidateIds.isEmpty()) {
+            return Collections.emptyList();
+        }
+        return userRepository.findByIdIn(candidateIds).stream()
+                .filter(u -> u.getId() != null && !Objects.equals(u.getId(), operatorId))
+                .filter(u -> Integer.valueOf(1).equals(u.getStatus()))
+                .sorted(Comparator.comparing(u -> u.getName() == null ? "" : u.getName()))
+                .map(u -> TransferCandidateItem.builder()
+                        .userId(u.getId())
+                        .name(u.getName())
+                        .userNo(u.getUserNo())
+                        .build())
+                .collect(Collectors.toList());
+    }
+
     // ==================== 4.7 获取常用退回原因模板 ====================
 
     /** 获取常用退回原因模板（GET /teacher/audits/reject-templates），按使用频率降序、排序升序。 */
@@ -957,7 +1015,30 @@ public class AuditTaskService {
         logEntry.setRevokedLogId(revokedLogId);
         logEntry.setVersion(version != null ? version : 1);
         logEntry.setIsDeletable(0);
+        logEntry.setSnapshotJson(buildDetailSnapshot(p));
         auditLogRepository.save(logEntry);
+    }
+
+    /**
+     * 生成审核时的申报详情快照。
+     * <p>
+     * 审核记录后续可能因学生重新提交而指向新版本，历史查看若直接读当前数据会失真；
+     * 因此在写审核日志时固化一份 {@link ActivityDetailResponse} JSON。生成失败仅记日志，
+     * 不阻断审核动作，历史查看会回退到当前版本。
+     */
+    private String buildDetailSnapshot(PendingApproval p) {
+        try {
+            ActivityTypeEnum type = toActivityType(p.getApprovableType());
+            if (type == null) {
+                return null;
+            }
+            ActivityDetailResponse detail = activityService.getDetail(
+                    type, p.getApprovableId(), p.getApplicantId());
+            return detail == null ? null : objectMapper.writeValueAsString(detail);
+        } catch (Exception e) {
+            log.warn("生成审核快照失败: taskId={}, err={}", p.getId(), e.getMessage());
+            return null;
+        }
     }
 
     private void notifyStudent(PendingApproval p, String category, String title, String content) {
@@ -1401,6 +1482,8 @@ public class AuditTaskService {
         private String archiveType;
         private Long approvableId;
         private String title;
+        /** 学生对已通过记录发起更正时填写的原因（仅档案更正场景非空） */
+        private String correctionReason;
         private Applicant applicant;
         private BaseInfo baseInfo;
         private Map<String, Object> detail;
@@ -1545,6 +1628,14 @@ public class AuditTaskService {
         private Long approvableId;
         private Long targetAuditorId;
         private String transferredAt;
+    }
+
+    @Data
+    @Builder
+    public static class TransferCandidateItem {
+        private Long userId;
+        private String name;
+        private String userNo;
     }
 
     @Data

@@ -32,4 +32,23 @@ public enum ArchiveTypeEnum {
         }
         return null;
     }
+
+    /**
+     * 兼容历史数据的短类型码。
+     * <p>
+     * 早期演示/导入数据使用 competition / research / certificate / training 等短码，
+     * 新提交使用 {@code academic_competition} 等完整码。详情读取统一先归一到完整码，
+     * 否则历史记录的扩展字段会被静默丢弃。
+     */
+    public static String normalizeAlias(String value) {
+        if (value == null) return null;
+        return switch (value) {
+            case "competition" -> ACADEMIC_COMPETITION.value;
+            case "innovation" -> INNOVATION_ENTREPRENEURSHIP.value;
+            case "research" -> ACADEMIC_RESEARCH.value;
+            case "certificate" -> HONOR_CERTIFICATE.value;
+            case "training" -> TRAINING_PROJECT.value;
+            default -> value;
+        };
+    }
 }

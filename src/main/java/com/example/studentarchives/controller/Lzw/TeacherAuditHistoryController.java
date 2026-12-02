@@ -5,9 +5,11 @@ import com.example.studentarchives.common.PageParam;
 import com.example.studentarchives.common.PageResult;
 import com.example.studentarchives.service.Lzw.AuditHistoryService;
 import com.example.studentarchives.service.Lzw.AuditHistoryService.HistoryItem;
+import com.example.studentarchives.service.Lzw.AuditHistoryService.HistorySnapshot;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -42,5 +44,15 @@ public class TeacherAuditHistoryController {
                 .build();
         return ApiResult.success(auditHistoryService.listHistory(userId, type, action, semesterId,
                 startDate, endDate, keyword, pageParam));
+    }
+
+    /**
+     * 获取某条审核记录的申报快照（GET /teacher/audits/history/{auditId}/snapshot）。
+     */
+    @GetMapping("/history/{auditId}/snapshot")
+    public ApiResult<HistorySnapshot> snapshot(
+            @AuthenticationPrincipal Long userId,
+            @PathVariable Long auditId) {
+        return ApiResult.success(auditHistoryService.getSnapshot(userId, auditId));
     }
 }

@@ -9,9 +9,15 @@ import com.example.studentarchives.dto.Lzw.activity.response.ActivityDetailRespo
 import com.example.studentarchives.dto.Lzw.activity.response.ActivityListItemResponse;
 import com.example.studentarchives.dto.Lzw.activity.response.ActivityStatusResponse;
 import com.example.studentarchives.entity.archive.*;
+import com.example.studentarchives.entity.approval.ApprovalInstance;
+import com.example.studentarchives.entity.approval.ApprovalNode;
 import com.example.studentarchives.entity.approval.PendingApproval;
 import com.example.studentarchives.entity.award.AwardApplication;
+import com.example.studentarchives.entity.career.CareerAction;
+import com.example.studentarchives.entity.career.CareerGoal;
+import com.example.studentarchives.entity.career.CareerMilestone;
 import com.example.studentarchives.entity.career.CareerPlan;
+import com.example.studentarchives.entity.career.CareerReflection;
 import com.example.studentarchives.entity.embed.ArchiveAuditInfo;
 import com.example.studentarchives.entity.file.AttachmentRelation;
 import com.example.studentarchives.entity.foundation.Dictionary;
@@ -21,9 +27,11 @@ import com.example.studentarchives.entity.version.ModelVersion;
 import com.example.studentarchives.enums.ActivityTypeEnum;
 import com.example.studentarchives.enums.ApplyStatusEnum;
 import com.example.studentarchives.enums.ApprovalInstanceStatusEnum;
+import com.example.studentarchives.enums.ApprovalNodeActionEnum;
 import com.example.studentarchives.enums.ArchiveTypeEnum;
 import com.example.studentarchives.enums.AttachmentBizTypeEnum;
 import com.example.studentarchives.enums.AwardTypeEnum;
+import com.example.studentarchives.enums.CareerProgressStatusEnum;
 import com.example.studentarchives.enums.FileStatusEnum;
 import com.example.studentarchives.enums.ModelVersionModelTypeEnum;
 import com.example.studentarchives.exception.BusinessException;
@@ -58,6 +66,10 @@ public class ActivityService {
     private final ArchiveRepository archiveRepository;
     private final AwardApplicationRepository awardApplicationRepository;
     private final CareerPlanRepository careerPlanRepository;
+    private final CareerGoalRepository careerGoalRepository;
+    private final CareerActionRepository careerActionRepository;
+    private final CareerMilestoneRepository careerMilestoneRepository;
+    private final CareerReflectionRepository careerReflectionRepository;
     private final AttachmentRelationRepository attachmentRelationRepository;
     private final SemesterRepository semesterRepository;
     private final SemesterEventTimeValidator semesterEventTimeValidator;
@@ -67,6 +79,7 @@ public class ActivityService {
     private final ApprovalSubmitService approvalSubmitService;
     private final PendingApprovalRepository pendingApprovalRepository;
     private final ApprovalInstanceRepository approvalInstanceRepository;
+    private final ApprovalNodeRepository approvalNodeRepository;
 
     // Archive extension repositories
     private final ArchiveCompetitionRepository competitionRepository;
@@ -370,6 +383,10 @@ public class ActivityService {
     // ==================== 私有：筛选匹配 ====================
 
     private boolean matchesFilter(ActivityListItemResponse item, ActivityListRequest req) {
+        if (Boolean.TRUE.equals(req.getExcludeDraft())
+                && Integer.valueOf(ApplyStatusEnum.DRAFT.getValue()).equals(item.getStatus())) {
+            return false;
+        }
         if (req.getStatus() != null && !req.getStatus().equals(item.getStatus())) return false;
         if (req.getArchiveType() != null && !req.getArchiveType().isEmpty()
                 && !req.getArchiveType().equals(item.getArchiveType())) return false;
@@ -500,11 +517,12 @@ public class ActivityService {
                 .auditorId(a.getAuditInfo() != null ? a.getAuditInfo().getAuditorId() : null)
                 .auditorName(resolveAuditorName(a.getAuditInfo()))
                 .rejectedReason(a.getAuditInfo() != null ? a.getAuditInfo().getRejectedReason() : null)
+                .correctionReason(a.getCorrectionReason())
                 .currentVersion(a.getAuditInfo() != null ? a.getAuditInfo().getCurrentVersion() : null)
                 .submitCount(a.getAuditInfo() != null ? a.getAuditInfo().getSubmitCount() : null)
                 .detail(buildArchiveDetail(a))
                 .evidenceFiles(queryFiles("archive", a.getId()))
-                .approvalHistory(Collections.emptyList())
+                .approvalHistory(buildApprovalHistory("Archive", a.getId()))
                 .versionHistory(queryVersionHistory(ModelVersionModelTypeEnum.ARCHIVE.getValue(), a.getId()))
                 .build();
     }
@@ -529,7 +547,7 @@ public class ActivityService {
                 .submitCount(a.getAuditInfo() != null ? a.getAuditInfo().getSubmitCount() : null)
                 .detail(buildAwardDetail(a))
                 .evidenceFiles(queryFiles("award", a.getId()))
-                .approvalHistory(Collections.emptyList())
+                .approvalHistory(buildApprovalHistory("AwardApplication", a.getId()))
                 .versionHistory(queryVersionHistory(ModelVersionModelTypeEnum.AWARD_APPLICATION.getValue(), a.getId()))
                 .build();
     }
@@ -551,7 +569,7 @@ public class ActivityService {
                 .submitCount(p.getAuditInfo() != null ? p.getAuditInfo().getSubmitCount() : null)
                 .detail(buildCareerPlanDetail(p))
                 .evidenceFiles(queryFiles("career_plan", p.getId()))
-                .approvalHistory(Collections.emptyList())
+                .approvalHistory(buildApprovalHistory("CareerPlan", p.getId()))
                 .versionHistory(queryVersionHistory(ModelVersionModelTypeEnum.CAREER_PLAN.getValue(), p.getId()))
                 .build();
     }
@@ -582,7 +600,7 @@ public class ActivityService {
         a.getAuditInfo().setSubmitCount(a.getAuditInfo().getSubmitCount() + 1);
         a.getAuditInfo().setCurrentVersion(a.getAuditInfo().getCurrentVersion() + 1);
         archiveRepository.save(a);
-        generatePendingApprovalIfSubmitted(a);
+        approvalSubmitService.createApprovalTaskForArchive(a);
 
         return ActivityStatusResponse.builder()
                 .id(a.getId()).type("archive")
@@ -649,7 +667,7 @@ public class ActivityService {
         a.getAuditInfo().setSubmitCount(a.getAuditInfo().getSubmitCount() + 1);
         a.getAuditInfo().setCurrentVersion(a.getAuditInfo().getCurrentVersion() + 1);
         awardApplicationRepository.save(a);
-        generatePendingApprovalIfSubmitted(a);
+        approvalSubmitService.createApprovalTaskForAward(a);
 
         return ActivityStatusResponse.builder()
                 .id(a.getId()).type("award")
@@ -685,7 +703,7 @@ public class ActivityService {
             p.getAuditInfo().setCurrentVersion(p.getAuditInfo().getCurrentVersion() + 1);
         }
         careerPlanRepository.save(p);
-        generatePendingApprovalIfSubmitted(p);
+        approvalSubmitService.createApprovalTaskForCareerPlan(p);
 
         return ActivityStatusResponse.builder()
                 .id(p.getId()).type("career_plan")
@@ -693,57 +711,6 @@ public class ActivityService {
                 .statusLabel(ApplyStatusEnum.of(p.getStatus()).getLabel())
                 .currentVersion(p.getAuditInfo().getCurrentVersion())
                 .submitCount(p.getAuditInfo().getSubmitCount()).build();
-    }
-
-    // ==================== 私有：审批任务生成 ====================
-
-    /**
-     * 编辑重新提交后生成教师端待审核任务（与编辑同一事务，失败使编辑回滚）。
-     * 仅当状态为待审批(1)时触发；草稿(0)不触发。
-     */
-    private void generatePendingApprovalIfSubmitted(Archive archive) {
-        if (archive.getStatus() == null || archive.getStatus() != ApplyStatusEnum.PENDING.getValue()) {
-            return;
-        }
-        User user = loadUser(archive.getUserId());
-        ArchiveTypeEnum typeEnum = ArchiveTypeEnum.of(archive.getArchiveType());
-        String categoryLabel = typeEnum != null ? typeEnum.getLabel() : archive.getArchiveType();
-        LocalDateTime submittedAt = archive.getAuditInfo() != null ? archive.getAuditInfo().getSubmittedAt() : null;
-        approvalSubmitService.createOnSubmit(
-                archive.getSchoolId(), "Archive", archive.getArchiveType(), archive.getId(),
-                archive.getUserId(), user.getName(), user.getUserNo(), archive.getTitle(),
-                categoryLabel, submittedAt);
-    }
-
-    private void generatePendingApprovalIfSubmitted(AwardApplication app) {
-        if (app.getStatus() == null || app.getStatus() != ApplyStatusEnum.PENDING.getValue()) {
-            return;
-        }
-        User user = loadUser(app.getUserId());
-        AwardTypeEnum typeEnum = AwardTypeEnum.of(app.getAwardType());
-        String categoryLabel = typeEnum != null ? typeEnum.getLabel() : app.getAwardType();
-        LocalDateTime submittedAt = app.getAuditInfo() != null ? app.getAuditInfo().getSubmittedAt() : null;
-        approvalSubmitService.createOnSubmit(
-                app.getSchoolId(), "AwardApplication", app.getAwardType(), app.getId(),
-                app.getUserId(), user.getName(), user.getUserNo(), app.getTitle(),
-                categoryLabel, submittedAt);
-    }
-
-    private void generatePendingApprovalIfSubmitted(CareerPlan plan) {
-        if (plan.getStatus() == null || plan.getStatus() != ApplyStatusEnum.PENDING.getValue()) {
-            return;
-        }
-        User user = loadUser(plan.getUserId());
-        LocalDateTime submittedAt = plan.getAuditInfo() != null ? plan.getAuditInfo().getSubmittedAt() : null;
-        approvalSubmitService.createOnSubmit(
-                plan.getSchoolId(), "CareerPlan", null, plan.getId(),
-                plan.getUserId(), user.getName(), user.getUserNo(), plan.getTitle(),
-                "职业生涯规划", submittedAt);
-    }
-
-    private User loadUser(Long userId) {
-        return userRepository.findById(userId)
-                .orElseThrow(() -> new BusinessException(ResultCode.TOKEN_INVALID, "用户不存在"));
     }
 
     // ==================== 私有：权限与状态校验 ====================
@@ -801,7 +768,7 @@ public class ActivityService {
     /** 根据档案类型构建 detail 对象（查扩展表 + 字典标签） */
     private Map<String, Object> buildArchiveDetail(Archive a) {
         Map<String, Object> detail = new LinkedHashMap<>();
-        String type = a.getArchiveType();
+        String type = ArchiveTypeEnum.normalizeAlias(a.getArchiveType());
         if (type == null) return detail;
 
         // 通用字段
@@ -975,12 +942,123 @@ public class ActivityService {
         if (p.getSource() != null) detail.put("source", p.getSource());
         if (p.getAiSuggestionId() != null) detail.put("aiSuggestionId", p.getAiSuggestionId());
         if (p.getRequireConfirm() != null) detail.put("requireConfirm", p.getRequireConfirm());
+
+        // 审核/教师查看需要看到规划主体：目标 → 行动 → 里程碑及附件，
+        // 以及阶段反思；否则教师只能看到一段概述，无法判断规划内容是否合理。
+        detail.put("goals", buildCareerPlanGoals(p.getId()));
+        detail.put("reflections", buildCareerPlanReflections(p.getId()));
         return detail;
     }
 
+    /** 职业规划目标 → 行动 → 里程碑（含行动成果附件与里程碑证明文件） */
+    private List<Map<String, Object>> buildCareerPlanGoals(Long planId) {
+        List<Map<String, Object>> goalItems = new ArrayList<>();
+        for (CareerGoal goal : careerGoalRepository.findByCareerPlanIdOrderBySortAsc(planId)) {
+            Map<String, Object> goalItem = new LinkedHashMap<>();
+            goalItem.put("id", goal.getId());
+            goalItem.put("goalTitle", goal.getGoalTitle());
+            goalItem.put("goalDesc", goal.getGoalDesc());
+            goalItem.put("targetDate", formatDate(goal.getTargetDate()));
+            goalItem.put("status", goal.getStatus());
+            goalItem.put("statusLabel", CareerProgressStatusEnum.of(goal.getStatus()).getLabel());
+
+            List<Map<String, Object>> actionItems = new ArrayList<>();
+            for (CareerAction action : careerActionRepository.findByGoalIdOrderBySortAsc(goal.getId())) {
+                Map<String, Object> actionItem = new LinkedHashMap<>();
+                actionItem.put("id", action.getId());
+                actionItem.put("actionTitle", action.getActionTitle());
+                actionItem.put("actionDesc", action.getActionDesc());
+                actionItem.put("status", action.getStatus());
+                actionItem.put("statusLabel", CareerProgressStatusEnum.of(action.getStatus()).getLabel());
+                actionItem.put("startDate", formatDate(action.getStartDate()));
+                actionItem.put("endDate", formatDate(action.getEndDate()));
+                actionItem.put("completionRate", action.getCompletionRate());
+
+                List<Map<String, Object>> fileItems = new ArrayList<>();
+                for (AttachmentRelation file : attachmentRelationRepository
+                        .findByBizTypeAndBizId(AttachmentBizTypeEnum.CAREER_ACTION.getValue(), action.getId())) {
+                    Map<String, Object> fileItem = new LinkedHashMap<>();
+                    fileItem.put("fileId", file.getId());
+                    fileItem.put("fileName", file.getOriginalName());
+                    fileItems.add(fileItem);
+                }
+                actionItem.put("files", fileItems);
+
+                List<Map<String, Object>> milestoneItems = new ArrayList<>();
+                for (CareerMilestone milestone : careerMilestoneRepository
+                        .findByActionIdOrderBySortAsc(action.getId())) {
+                    Map<String, Object> milestoneItem = new LinkedHashMap<>();
+                    milestoneItem.put("id", milestone.getId());
+                    milestoneItem.put("milestoneTitle", milestone.getMilestoneTitle());
+                    milestoneItem.put("milestoneDate", formatDate(milestone.getMilestoneDate()));
+                    milestoneItem.put("isAchieved", milestone.getIsAchieved());
+                    milestoneItem.put("proofFileId", milestone.getProofFileId());
+                    if (milestone.getProofFileId() != null) {
+                        attachmentRelationRepository.findById(milestone.getProofFileId())
+                                .ifPresent(proof -> milestoneItem.put("proofFileName", proof.getOriginalName()));
+                    }
+                    milestoneItems.add(milestoneItem);
+                }
+                actionItem.put("milestones", milestoneItems);
+                actionItems.add(actionItem);
+            }
+            goalItem.put("actions", actionItems);
+            goalItems.add(goalItem);
+        }
+        return goalItems;
+    }
+
+    /** 职业规划阶段反思 */
+    private List<Map<String, Object>> buildCareerPlanReflections(Long planId) {
+        return careerReflectionRepository.findByCareerPlanIdOrderByCreatedAtAsc(planId).stream()
+                .map(r -> {
+                    Map<String, Object> item = new LinkedHashMap<>();
+                    item.put("id", r.getId());
+                    item.put("reflectionContent", r.getReflectionContent());
+                    item.put("createdAt", format(r.getCreatedAt()));
+                    return item;
+                })
+                .collect(Collectors.toList());
+    }
+
     /** 查审核人姓名 */
-    private String resolveAuditorName(ArchiveAuditInfo audit) {
-        if (audit == null || audit.getAuditorId() == null) return null;
+    /**
+     * 构建审批历史（学生端活动详情展示逐条审批进度）。
+     * <p>
+     * 取该申报最近一次审批实例的节点记录，仅输出已产生动作（通过/退回/转交/跳过）的节点；
+     * 待审核节点不展示，避免把「尚未处理」误当成审计结果。
+     */
+    private List<ActivityDetailResponse.ApprovalHistoryItem> buildApprovalHistory(
+            String approvableType, Long approvableId) {
+        List<ApprovalInstance> instances = approvalInstanceRepository
+                .findByApprovableTypeAndApprovableIdOrderByIdDesc(approvableType, approvableId);
+        if (instances.isEmpty()) {
+            return Collections.emptyList();
+        }
+        Long instanceId = instances.get(0).getId();
+        Map<Long, String> names = new HashMap<>();
+        return approvalNodeRepository.findByInstanceIdOrderByStepNoAsc(instanceId).stream()
+                .filter(n -> n.getAction() != null)
+                .map(n -> ActivityDetailResponse.ApprovalHistoryItem.builder()
+                        .stepNo(n.getStepNo())
+                        .stepName(n.getStepName())
+                        .auditorName(resolveUserName(n.getActualAuditorId() != null
+                                ? n.getActualAuditorId() : n.getAssignedAuditorId(), names))
+                        .action(n.getAction())
+                        .actionLabel(ApprovalNodeActionEnum.of(n.getAction()).getLabel())
+                        .comment(n.getComment())
+                        .completedAt(format(n.getCompletedAt()))
+                        .build())
+                .collect(Collectors.toList());
+    }
+
+    private String resolveUserName(Long userId, Map<Long, String> cache) {
+        if (userId == null) return null;
+        return cache.computeIfAbsent(userId,
+                id -> userRepository.findById(id).map(User::getName).orElse(null));
+    }
+
+    private String resolveAuditorName(ArchiveAuditInfo audit) {        if (audit == null || audit.getAuditorId() == null) return null;
         return userRepository.findById(audit.getAuditorId())
                 .map(u -> u.getName())
                 .orElse(null);

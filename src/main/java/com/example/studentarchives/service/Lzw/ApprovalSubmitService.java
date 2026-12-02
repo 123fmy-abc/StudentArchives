@@ -15,9 +15,12 @@ import com.example.studentarchives.entity.embed.ArchiveAuditInfo;
 import com.example.studentarchives.entity.log.AuditLog;
 import com.example.studentarchives.entity.message.UserMessage;
 import com.example.studentarchives.entity.user.RoleScope;
+import com.example.studentarchives.entity.user.User;
 import com.example.studentarchives.entity.user.UserRole;
 import com.example.studentarchives.enums.ApplyStatusEnum;
+import com.example.studentarchives.enums.ArchiveTypeEnum;
 import com.example.studentarchives.enums.AuditActionEnum;
+import com.example.studentarchives.enums.AwardTypeEnum;
 import com.example.studentarchives.exception.BusinessException;
 import com.example.studentarchives.repository.ApprovalDelegationRepository;
 import com.example.studentarchives.repository.ApprovalFlowMappingRepository;
@@ -47,6 +50,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
@@ -137,6 +141,60 @@ public class ApprovalSubmitService {
                     approvableType, approvableId, e.getMessage(), e);
             throw new BusinessException(ResultCode.APPROVAL_TASK_CREATE_FAILED);
         }
+    }
+
+    /**
+     * 档案提交/重新提交后创建审批任务（唯一入口）。
+     * <p>
+     * 各提交 Service 不再自行拼装审批参数，统一委托本方法，避免分类标签、
+     * 申请人信息与审批触发条件在多个实现中漂移。仅待审批状态触发，草稿不生成待办。
+     */
+    public void createApprovalTaskForArchive(Archive archive) {
+        if (archive.getStatus() == null
+                || archive.getStatus() != ApplyStatusEnum.PENDING.getValue()) {
+            return;
+        }
+        User user = loadApplicant(archive.getUserId());
+        ArchiveTypeEnum typeEnum = ArchiveTypeEnum.of(archive.getArchiveType());
+        createOnSubmit(archive.getSchoolId(), "Archive", archive.getArchiveType(), archive.getId(),
+                archive.getUserId(), user.getName(), user.getUserNo(), archive.getTitle(),
+                typeEnum != null ? typeEnum.getLabel() : archive.getArchiveType(),
+                archive.getAuditInfo() != null ? archive.getAuditInfo().getSubmittedAt() : null);
+    }
+
+    /**
+     * 奖项提交/重新提交后创建审批任务（唯一入口），语义同 {@link #createApprovalTaskForArchive}。
+     */
+    public void createApprovalTaskForAward(AwardApplication app) {
+        if (app.getStatus() == null || app.getStatus() != ApplyStatusEnum.PENDING.getValue()) {
+            return;
+        }
+        User user = loadApplicant(app.getUserId());
+        AwardTypeEnum typeEnum = AwardTypeEnum.of(app.getAwardType());
+        createOnSubmit(app.getSchoolId(), "AwardApplication", app.getAwardType(), app.getId(),
+                app.getUserId(), user.getName(), user.getUserNo(), app.getTitle(),
+                typeEnum != null ? typeEnum.getLabel() : app.getAwardType(),
+                app.getAuditInfo() != null ? app.getAuditInfo().getSubmittedAt() : null);
+    }
+
+    /**
+     * 职业规划提交/重新提交后创建审批任务（唯一入口），语义同 {@link #createApprovalTaskForArchive}。
+     */
+    public void createApprovalTaskForCareerPlan(CareerPlan plan) {
+        if (plan.getStatus() == null || plan.getStatus() != ApplyStatusEnum.PENDING.getValue()) {
+            return;
+        }
+        User user = loadApplicant(plan.getUserId());
+        createOnSubmit(plan.getSchoolId(), "CareerPlan", null, plan.getId(),
+                plan.getUserId(), user.getName(), user.getUserNo(), plan.getTitle(),
+                "职业生涯规划",
+                plan.getAuditInfo() != null ? plan.getAuditInfo().getSubmittedAt() : null);
+    }
+
+    /** 读取申请人；不存在说明登录态已失效，按 TOKEN_INVALID 处理 */
+    private User loadApplicant(Long userId) {
+        return userRepository.findById(userId)
+                .orElseThrow(() -> new BusinessException(ResultCode.TOKEN_INVALID, "用户不存在"));
     }
 
     /**
@@ -514,9 +572,42 @@ public class ApprovalSubmitService {
      * 学院/专业/班级节点（scopeType=2/3/4）：数据范围需精确命中节点 scopeId。
      */
     private Long resolveAuditor(Long roleId, Integer scopeType, Long scopeId, Long schoolId) {
+        List<Long> candidates = collectEligibleAuditors(roleId, scopeType, scopeId, schoolId);
+        if (candidates.isEmpty()) {
+            return null;
+        }
+        return candidates.stream()
+                .min(Comparator
+                        .comparingLong((Long uid) -> pendingApprovalRepository.countByAuditorIdAndStatus(uid, 1))
+                        .thenComparing(uid -> uid))
+                .orElse(null);
+    }
+
+    /**
+     * 列出满足指定审批节点角色与数据范围的候选审批人（供转交/指定下一审批人下拉使用）。
+     * 与自动分配使用同一套 {@link #isAuditorEligible} 口径，避免出现“下拉可选但提交被拒绝”。
+     */
+    public List<Long> listEligibleAuditorIds(Long roleId, Integer scopeType, Long scopeId, Long schoolId) {
+        return collectEligibleAuditors(roleId, scopeType, scopeId, schoolId);
+    }
+
+    /**
+     * 列出指定审批步骤在该学生组织上下文下的候选审批人。
+     * <p>
+     * 「指定下一审批人」的步骤范围（学院/专业/班级）依赖学生归属，
+     * 不能直接拿当前任务节点的 scopeId 复用，否则候选人与最终自动分配口径不一致。
+     */
+    public List<Long> listEligibleAuditorIdsForStudent(Long roleId, Integer scopeType,
+                                                       Long applicantId, Long schoolId) {
+        TeacherScopeValidator.StudentContext ctx = resolveStudentContext(applicantId);
+        Long scopeId = resolveScopeId(schoolId, scopeType, ctx);
+        return collectEligibleAuditors(roleId, scopeType, scopeId, schoolId);
+    }
+
+    private List<Long> collectEligibleAuditors(Long roleId, Integer scopeType, Long scopeId, Long schoolId) {
         if (!isAuditorRole(roleId)) {
             log.warn("审批节点角色不可用（不存在/已禁用/非审批角色），跳过自动分配: roleId={}", roleId);
-            return null;
+            return Collections.emptyList();
         }
         List<UserRole> userRoles = userRoleRepository.findByRoleId(roleId);
         LocalDate today = LocalDate.now();
@@ -533,14 +624,7 @@ public class ApprovalSubmitService {
                 candidates.add(candidateId);
             }
         }
-        if (candidates.isEmpty()) {
-            return null;
-        }
-        return candidates.stream()
-                .min(Comparator
-                        .comparingLong((Long uid) -> pendingApprovalRepository.countByAuditorIdAndStatus(uid, 1))
-                        .thenComparing(uid -> uid))
-                .orElse(null);
+        return candidates;
     }
 
     /** 单条授权是否覆盖节点范围且处于生效期内 */

@@ -171,6 +171,20 @@ public class ResumeExportService {
      */
     @Transactional
     public ExportSubmitResponse submitExport(Long userId, ExportRequest request) {
+        return doSubmitExport(userId, userId, request, true);
+    }
+
+    /**
+     * 教师端为学生导出简历：简历数据归属于学生，导出任务/操作日志记在教师名下，
+     * 且不向学生发送“简历导出完成”通知（避免学生收到并非本人发起的导出提醒）。
+     */
+    @Transactional
+    public ExportSubmitResponse exportForTeacher(Long teacherId, Long studentId, ExportRequest request) {
+        return doSubmitExport(studentId, teacherId, request, false);
+    }
+
+    private ExportSubmitResponse doSubmitExport(Long userId, Long operatorId, ExportRequest request,
+                                                boolean notifyStudent) {
         // sections 不传或为空时默认全栏目导出
         List<String> sections = (request.getSections() == null || request.getSections().isEmpty())
                 ? DEFAULT_SECTIONS : request.getSections();
@@ -207,7 +221,7 @@ public class ResumeExportService {
         ExportJob job = new ExportJob();
         job.setSchoolId(schoolId);
         job.setTemplateId(template.getId());
-        job.setOperatorId(userId);
+        job.setOperatorId(operatorId);
         job.setExportType("resume");
         job.setScopeType(1);
         job.setScopeId(schoolId);
@@ -270,7 +284,7 @@ public class ResumeExportService {
 
         ExportOperationLog opLog = new ExportOperationLog();
         opLog.setSchoolId(schoolId);
-        opLog.setOperatorId(userId);
+        opLog.setOperatorId(operatorId);
         opLog.setExportType("resume");
         opLog.setAction(1);
         opLog.setScopeType(1);
@@ -283,19 +297,21 @@ public class ResumeExportService {
         opLog.setStatus(1);
         exportOperationLogRepository.save(opLog);
 
-        UserMessage message = new UserMessage();
-        message.setUserId(userId);
-        message.setSenderType(1);
-        message.setCategory("system_notice");
-        message.setTitle("简历导出完成");
-        message.setContent("您的个人简历已生成，可立即下载（7 天内有效）。");
-        message.setRelatedType("resume");
-        message.setRelatedId(job.getId());
-        message.setJumpUrl("/profile/resume/export");
-        message.setIsRead(0);
-        message.setIsArchived(0);
-        message.setIsImportant(0);
-        userMessageRepository.save(message);
+        if (notifyStudent) {
+            UserMessage message = new UserMessage();
+            message.setUserId(userId);
+            message.setSenderType(1);
+            message.setCategory("system_notice");
+            message.setTitle("简历导出完成");
+            message.setContent("您的个人简历已生成，可立即下载（7 天内有效）。");
+            message.setRelatedType("resume");
+            message.setRelatedId(job.getId());
+            message.setJumpUrl("/profile/resume/export");
+            message.setIsRead(0);
+            message.setIsArchived(0);
+            message.setIsImportant(0);
+            userMessageRepository.save(message);
+        }
 
         String downloadUrl = ossFileService.getFileUrl(relation.getFilePath(), originalName);
         return ExportSubmitResponse.builder()
