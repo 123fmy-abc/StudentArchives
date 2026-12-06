@@ -347,7 +347,7 @@ public class AuthService {
             throw new BusinessException(ResultCode.DATA_ALREADY_EXISTS, "该学号已注册，请直接登录");
         }
         // 4. 邮箱唯一：找回密码按邮箱定位账号，重复邮箱会导致密码重置串号
-        if (userContactInfoRepository.findByEmail(email).isPresent()) {
+        if (userContactInfoRepository.existsByEmail(email)) {
             throw new BusinessException(ResultCode.DATA_ALREADY_EXISTS, "该邮箱已被其他账号使用");
         }
 

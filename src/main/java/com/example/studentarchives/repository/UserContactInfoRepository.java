@@ -18,6 +18,11 @@ public interface UserContactInfoRepository extends JpaRepository<UserContactInfo
 
     Optional<UserContactInfo> findByEmail(String email);
 
+    /**
+     * 邮箱是否已被占用（exists 语义，历史重复邮箱数据不会抛 NonUniqueResultException）
+     */
+    boolean existsByEmail(String email);
+
     List<UserContactInfo> findByUserIdIn(Collection<Long> userIds);
 
     /**

@@ -72,6 +72,24 @@ public class LlmClient {
      * @throws IllegalStateException 未配置 Key、网络/超时/HTTP 非 2xx、响应缺失时
      */
     public ChatResult chat(List<ChatMessage> messages, String modelName) {
+        return chat(messages, modelName, props.getTemperature(), props.getMaxTokens());
+    }
+
+    /**
+     * 非流式调用大模型，可指定温度与最大 token 数（分类、JSON 抽取等确定性场景使用）。
+     *
+     * @throws IllegalStateException 未配置 Key、网络/超时/HTTP 非 2xx、响应缺失时
+     */
+    public ChatResult chat(List<ChatMessage> messages, double temperature, int maxTokens) {
+        return chat(messages, props.getModel(), temperature, maxTokens);
+    }
+
+    /**
+     * 非流式调用大模型，可指定模型名、温度与最大 token 数。
+     *
+     * @throws IllegalStateException 未配置 Key、网络/超时/HTTP 非 2xx、响应缺失时
+     */
+    public ChatResult chat(List<ChatMessage> messages, String modelName, double temperature, int maxTokens) {
         if (props.getApiKey() == null || props.getApiKey().isBlank()) {
             throw new IllegalStateException("未配置 LLM_API_KEY");
         }
@@ -80,8 +98,8 @@ public class LlmClient {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("model", modelName == null || modelName.isBlank() ? props.getModel() : modelName);
         body.put("messages", messages);
-        body.put("temperature", props.getTemperature());
-        body.put("max_tokens", props.getMaxTokens());
+        body.put("temperature", temperature);
+        body.put("max_tokens", maxTokens);
         body.put("stream", false);
 
         HttpRequest request = HttpRequest.newBuilder()
