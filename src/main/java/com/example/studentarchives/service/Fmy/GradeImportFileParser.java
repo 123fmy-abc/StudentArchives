@@ -96,6 +96,33 @@ public class GradeImportFileParser {
         return mapToRecords(rawRows, columns, hasHeaderRow);
     }
 
+    /**
+     * 解析文件为原始单元格矩阵（不做模板列映射）。
+     * <p>用于只需读取单列（如仅识别「竞赛名称」列）的导入场景，调用方自行定位列下标。</p>
+     *
+     * @param bytes     文件字节内容
+     * @param extension 文件扩展名（小写，不含点）
+     * @return 按行组织的单元格值矩阵
+     */
+    public List<List<String>> parseRows(byte[] bytes, String extension) {
+        if (bytes == null || bytes.length == 0) {
+            throw new BusinessException(ResultCode.PARAM_ERROR, "文件内容为空");
+        }
+        List<List<String>> rows;
+        if (EXT_CSV.equalsIgnoreCase(extension)) {
+            rows = parseCsv(bytes);
+        } else if (EXT_XLSX.equalsIgnoreCase(extension)) {
+            rows = parseXlsx(bytes);
+        } else {
+            throw new BusinessException(ResultCode.FILE_FORMAT_ERROR,
+                    "暂不支持 ." + extension + " 格式，请使用 .xlsx 或 .csv");
+        }
+        if (rows.size() > MAX_ROWS) {
+            throw new BusinessException(ResultCode.PARAM_OUT_OF_RANGE, "文件行数超过上限 " + MAX_ROWS);
+        }
+        return rows;
+    }
+
     /** 生成模板文件表头行（CSV） */
     public String buildHeaderLine(List<TemplateColumn> columns) {
         StringBuilder sb = new StringBuilder();

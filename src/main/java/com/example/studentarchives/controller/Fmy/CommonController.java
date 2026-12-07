@@ -10,6 +10,7 @@ import com.example.studentarchives.dto.Fmy.common.response.IndicatorTreeResponse
 import com.example.studentarchives.dto.Fmy.common.response.SemesterItemResponse;
 import com.example.studentarchives.dto.Fmy.formtemplate.response.FormTemplateRenderResponse;
 import com.example.studentarchives.service.Fmy.CommonService;
+import com.example.studentarchives.service.Fmy.SuggestionService;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -40,6 +41,7 @@ import java.util.Map;
 public class CommonController {
 
     private final CommonService commonService;
+    private final SuggestionService suggestionService;
 
     // ==================== 文件上传 ====================
 
@@ -295,5 +297,31 @@ public class CommonController {
         // 默认使用学校 ID=1（单学校场景）
         IndicatorTreeResponse response = commonService.getIndicators(versionId, 1L);
         return ApiResult.success(response);
+    }
+
+    // ==================== 输入联想 ====================
+
+    /**
+     * 输入联想
+     * <p>
+     * 按字段类型返回本校历史填写/搜索词条（已排除草稿），并与竞赛库等种子词合并去重。
+     *
+     * @param field   联想字段（中/英文均可，如 竞赛名称、company、项目名称）
+     * @param keyword 已输入关键字，可为空
+     * @param limit   返回条数上限，默认 10
+     * @param userId  当前登录用户 ID（用于确定所属学校）
+     * @return 去重后的联想词列表
+     */
+    @GetMapping("/suggestions")
+    public ApiResult<List<String>> suggestions(
+            @RequestParam("field") String field,
+            @RequestParam(value = "keyword", required = false) String keyword,
+            @RequestParam(value = "limit", defaultValue = "10") Integer limit,
+            @AuthenticationPrincipal Long userId) {
+        Long schoolId = suggestionService.resolveSchoolId(userId);
+        if (schoolId == null) {
+            return ApiResult.success(List.of());
+        }
+        return ApiResult.success(suggestionService.suggest(schoolId, field, keyword, limit));
     }
 }
