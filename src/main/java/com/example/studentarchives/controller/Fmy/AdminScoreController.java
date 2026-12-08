@@ -25,6 +25,9 @@ import org.springframework.web.bind.annotation.RestController;
  * 所有接口需通过 {@link AdminScoreService} 校验 admin 角色或管理端专属权限码
  * {@code score:recalculate:admin}，教师侧权限码 {@code score:recalculate} 不可用于管理端接口，
  * 越权返回 20005 无访问权限。触发重算写入 audit_log 审计日志（module=score, action=recalculate）。
+ * <p>
+ * 重复实现说明：管理端评分重算页面统一调用教师端 {@code /teacher/scores/*}（管理员放行，
+ * targetType 限 1/2/3）；本控制器支持 targetType 4/5，保留给后台任务与后续扩展，当前管理端 UI 不接入。
  */
 @RestController
 @RequestMapping("/admin/scores")

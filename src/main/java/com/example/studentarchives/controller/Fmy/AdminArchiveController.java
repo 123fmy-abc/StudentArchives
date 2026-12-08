@@ -23,6 +23,9 @@ import org.springframework.web.bind.annotation.RestController;
  * <p>
  * 所有接口通过 {@link AdminArchiveService} 校验 admin 角色或 archive:view 权限码，
  * 越权返回 20005 无访问权限。学校范围由当前登录用户推导，不接受前端传入 schoolId。
+ * <p>
+ * 重复实现说明：管理端档案页面统一调用教师端 {@code /teacher/archives*}（管理员直通范围校验），
+ * 本控制器保留用于兼容已有调用方，不再新增前端接入。
  */
 @RestController
 @RequestMapping("/admin/archives")
