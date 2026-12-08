@@ -78,6 +78,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -165,12 +166,14 @@ public class AuditTaskService {
         int from = pageParam.getOffset();
         int to = Math.min(from + pageParam.getPerPage(), total);
 
-        Map<Long, ApplicantInfo> applicantCache = new HashMap<>();
-        List<PendingListItem> items = (from < total)
-                ? ordered.subList(from, to).stream()
-                    .map(p -> toListItem(p, applicantCache))
-                    .collect(Collectors.toList())
-                : Collections.emptyList();
+        // 列表只取当前页；申报主体/申请人/学期名称均按批预取，避免逐条回查
+        List<PendingApproval> pageItems = from < total ? ordered.subList(from, to) : Collections.emptyList();
+        Map<Long, ApplicantInfo> applicantCache = prefetchApplicantInfo(pageItems);
+        Map<String, ApprovableInfo> approvableCache = prefetchApprovableInfo(pageItems);
+        Map<Long, String> semesterNameCache = new HashMap<>();
+        List<PendingListItem> items = pageItems.stream()
+                .map(p -> toListItem(p, applicantCache, approvableCache, semesterNameCache))
+                .collect(Collectors.toList());
 
         return PageResult.of(items, total, pageParam);
     }
@@ -685,15 +688,25 @@ public class AuditTaskService {
                                                  String sortOrder) {
         List<PendingApproval> all = pendingApprovalRepository.findByStatusAndSchoolId(1, schoolId);
         List<ApprovalDelegation> activeDelegations = resolveActiveDelegations(teacherId);
+        // 一次解析即可：原实现 isInScope 会对每条待办重复查一次 user_roles/roles，
+        // 几百条待办就是几百次查询（审核中心超时的直接原因）。
+        boolean admin = isAdmin(teacherId);
+        // 申报主体、节点、申请人、学生范围校验全部按请求缓存/批量预取，避免 N+1
+        Map<String, ApprovableInfo> approvableCache = prefetchApprovableInfo(all);
+        Map<Long, ApprovalNode> nodeCache = new HashMap<>();
+        Map<Long, Boolean> nodeEligibilityCache = new HashMap<>();
+        Map<Long, Boolean> studentScopeCache = new HashMap<>();
+        Map<Long, ApplicantInfo> applicantInfoCache = new HashMap<>();
         List<PendingApproval> result = new ArrayList<>();
         for (PendingApproval p : all) {
-            if (!isInScope(p, teacherId, schoolId, activeDelegations)) {
+            if (!isInScope(p, teacherId, schoolId, activeDelegations, admin,
+                    nodeCache, nodeEligibilityCache, studentScopeCache)) {
                 continue;
             }
             if (type != null && !type.isEmpty() && !type.equals(toTypeCode(p.getApprovableType()))) {
                 continue;
             }
-            ApprovableInfo info = resolveApprovableInfo(p);
+            ApprovableInfo info = resolveApprovableInfo(p, approvableCache);
             if (info == null) {
                 continue;
             }
@@ -703,13 +716,17 @@ public class AuditTaskService {
             if (semesterId != null && !semesterId.equals(info.semesterId)) {
                 continue;
             }
-            if (grade != null && !grade.isEmpty() && !grade.equals(buildApplicantInfo(p.getApplicantId()).grade)) {
-                continue;
+            if (grade != null && !grade.isEmpty()) {
+                ApplicantInfo applicant = applicantInfoCache.computeIfAbsent(
+                        p.getApplicantId(), this::buildApplicantInfo);
+                if (!grade.equals(applicant.grade)) {
+                    continue;
+                }
             }
             if (keyword != null && !keyword.isEmpty() && !matchesKeyword(p, keyword)) {
                 continue;
             }
-            if (scopeType != null && !matchesNodeScope(p, scopeType, scopeId)) {
+            if (scopeType != null && !matchesNodeScope(p, scopeType, scopeId, nodeCache)) {
                 continue;
             }
             result.add(p);
@@ -735,8 +752,9 @@ public class AuditTaskService {
         return s != null && s.toLowerCase().contains(k);
     }
 
-    private boolean matchesNodeScope(PendingApproval p, Integer scopeType, Long scopeId) {
-        ApprovalNode node = approvalNodeRepository.findById(p.getNodeId()).orElse(null);
+    private boolean matchesNodeScope(PendingApproval p, Integer scopeType, Long scopeId,
+                                     Map<Long, ApprovalNode> nodeCache) {
+        ApprovalNode node = loadNodeCached(p.getNodeId(), nodeCache);
         if (node == null) {
             return false;
         }
@@ -767,7 +785,20 @@ public class AuditTaskService {
      */
     private boolean isInScope(PendingApproval p, Long teacherId, Long schoolId,
                               List<ApprovalDelegation> activeDelegations) {
-        if (isAdmin(teacherId)) {
+        return isInScope(p, teacherId, schoolId, activeDelegations, isAdmin(teacherId),
+                new HashMap<>(), new HashMap<>(), new HashMap<>());
+    }
+
+    /**
+     * 批量场景下的范围判定：{@code admin} 与各类缓存由调用方在循环外准备一次，
+     * 避免对每条待办重复解析角色/节点/学生范围。
+     */
+    private boolean isInScope(PendingApproval p, Long teacherId, Long schoolId,
+                              List<ApprovalDelegation> activeDelegations, boolean admin,
+                              Map<Long, ApprovalNode> nodeCache,
+                              Map<Long, Boolean> nodeEligibilityCache,
+                              Map<Long, Boolean> studentScopeCache) {
+        if (admin) {
             // 管理员仅免除角色范围限制，仍必须限定在本校任务内，避免凭 taskId 跨校审批
             return Objects.equals(p.getSchoolId(), schoolId);
         }
@@ -782,17 +813,46 @@ public class AuditTaskService {
         }
         // 共享待办：授权范围覆盖学生还不够，还必须持有当前节点要求的角色与节点授权范围，
         // 否则「按角色配置的审核节点」会被范围内任意教师处理。
-        return studentInScope(p.getApplicantId(), teacherId, schoolId) && isNodeAuditorEligible(p, teacherId);
+        return studentInScopeCached(p.getApplicantId(), teacherId, schoolId, studentScopeCache)
+                && isNodeAuditorEligibleCached(p, teacherId, nodeCache, nodeEligibilityCache);
     }
 
     /** 当前教师是否满足待办所在节点的角色与范围要求（与审批人解析口径一致） */
     private boolean isNodeAuditorEligible(PendingApproval p, Long teacherId) {
-        ApprovalNode node = approvalNodeRepository.findById(p.getNodeId()).orElse(null);
-        if (node == null) {
+        return isNodeAuditorEligibleCached(p, teacherId, new HashMap<>(), new HashMap<>());
+    }
+
+    /**
+     * 节点资格带缓存版本：同一请求内同一节点的角色/范围要求固定，
+     * 只需对每个节点判断一次，而不是每条待办判断一次。
+     */
+    private boolean isNodeAuditorEligibleCached(PendingApproval p, Long teacherId,
+                                                Map<Long, ApprovalNode> nodeCache,
+                                                Map<Long, Boolean> eligibilityCache) {
+        Long nodeId = p.getNodeId();
+        if (nodeId == null) {
             return false;
         }
-        return approvalSubmitService.isAuditorEligible(teacherId, node.getRoleId(),
-                node.getScopeType(), node.getScopeId(), p.getSchoolId());
+        return eligibilityCache.computeIfAbsent(nodeId, id -> {
+            ApprovalNode node = loadNodeCached(id, nodeCache);
+            return node != null && approvalSubmitService.isAuditorEligible(teacherId, node.getRoleId(),
+                    node.getScopeType(), node.getScopeId(), p.getSchoolId());
+        });
+    }
+
+    private boolean studentInScopeCached(Long studentId, Long teacherId, Long schoolId,
+                                         Map<Long, Boolean> cache) {
+        if (studentId == null) {
+            return false;
+        }
+        return cache.computeIfAbsent(studentId, id -> studentInScope(id, teacherId, schoolId));
+    }
+
+    private ApprovalNode loadNodeCached(Long nodeId, Map<Long, ApprovalNode> cache) {
+        if (nodeId == null) {
+            return null;
+        }
+        return cache.computeIfAbsent(nodeId, id -> approvalNodeRepository.findById(id).orElse(null));
     }
 
     /**
@@ -1186,8 +1246,10 @@ public class AuditTaskService {
         }
     }
 
-    private PendingListItem toListItem(PendingApproval p, Map<Long, ApplicantInfo> applicantCache) {
-        ApprovableInfo info = resolveApprovableInfo(p);
+    private PendingListItem toListItem(PendingApproval p, Map<Long, ApplicantInfo> applicantCache,
+                                      Map<String, ApprovableInfo> approvableCache,
+                                      Map<Long, String> semesterNameCache) {
+        ApprovableInfo info = resolveApprovableInfo(p, approvableCache);
         ApplicantInfo applicant = applicantCache.computeIfAbsent(p.getApplicantId(), this::buildApplicantInfo);
         ApplyStatusEnum status = ApplyStatusEnum.of(p.getStatus());
         DuplicateCheckStatusEnum dup = DuplicateCheckStatusEnum.of(info != null ? info.duplicateCheckStatus : null);
@@ -1204,7 +1266,7 @@ public class AuditTaskService {
                 .className(applicant != null ? applicant.className : null)
                 .majorName(applicant != null ? applicant.majorName : null)
                 .semesterId(info != null ? info.semesterId : null)
-                .semesterName(lookupSemesterName(info != null ? info.semesterId : null))
+                .semesterName(cachedSemesterName(info != null ? info.semesterId : null, semesterNameCache))
                 .submitTime(format(p.getSubmittedAt()))
                 .stepNo(p.getStepNo())
                 .stepName(p.getStepName())
@@ -1360,6 +1422,104 @@ public class AuditTaskService {
         return null;
     }
 
+    /** 带请求级缓存的申报主体解析（缓存中不存在即视为主体已删除）。 */
+    private ApprovableInfo resolveApprovableInfo(PendingApproval p, Map<String, ApprovableInfo> cache) {
+        if (cache == null) {
+            return resolveApprovableInfo(p);
+        }
+        return cache.get(approvableKey(p.getApprovableType(), p.getApprovableId()));
+    }
+
+    private String approvableKey(String approvableType, Long approvableId) {
+        return approvableType + "#" + approvableId;
+    }
+
+    /**
+     * 批量预取待办对应的申报主体，把「每条待办一次 findById」压缩为最多 3 次 IN 查询。
+     * 缺失的主体不会出现在结果里，调用方据此按“主体已删除”过滤。
+     */
+    private Map<String, ApprovableInfo> prefetchApprovableInfo(List<PendingApproval> pendings) {
+        Set<Long> archiveIds = new HashSet<>();
+        Set<Long> awardIds = new HashSet<>();
+        Set<Long> planIds = new HashSet<>();
+        for (PendingApproval p : pendings) {
+            Long id = p.getApprovableId();
+            if (id == null) {
+                continue;
+            }
+            String type = p.getApprovableType();
+            if ("Archive".equals(type)) {
+                archiveIds.add(id);
+            } else if ("AwardApplication".equals(type)) {
+                awardIds.add(id);
+            } else if ("CareerPlan".equals(type)) {
+                planIds.add(id);
+            }
+        }
+        Map<String, ApprovableInfo> cache = new HashMap<>();
+        if (!archiveIds.isEmpty()) {
+            for (Archive a : archiveRepository.findAllById(archiveIds)) {
+                ArchiveTypeEnum e = ArchiveTypeEnum.of(a.getArchiveType());
+                cache.put(approvableKey("Archive", a.getId()),
+                        new ApprovableInfo(a.getArchiveType(), e != null ? e.getLabel() : null, a.getSemesterId(),
+                                a.getDuplicateCheckStatus(), a.getDuplicateInfo()));
+            }
+        }
+        if (!awardIds.isEmpty()) {
+            for (AwardApplication a : awardApplicationRepository.findAllById(awardIds)) {
+                AwardTypeEnum e = AwardTypeEnum.of(a.getAwardType());
+                cache.put(approvableKey("AwardApplication", a.getId()),
+                        new ApprovableInfo(a.getAwardType(), e != null ? e.getLabel() : null, a.getSemesterId(),
+                                null, null));
+            }
+        }
+        if (!planIds.isEmpty()) {
+            for (CareerPlan c : careerPlanRepository.findAllById(planIds)) {
+                cache.put(approvableKey("CareerPlan", c.getId()),
+                        new ApprovableInfo(null, null, c.getSemesterId(), null, null));
+            }
+        }
+        return cache;
+    }
+
+    /** 批量预取申请人班级/专业/年级，把每条待办的 3 次回查压缩为固定几次 IN 查询。 */
+    private Map<Long, ApplicantInfo> prefetchApplicantInfo(List<PendingApproval> pendings) {
+        Set<Long> userIds = pendings.stream()
+                .map(PendingApproval::getApplicantId)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+        Map<Long, ApplicantInfo> cache = new HashMap<>();
+        if (userIds.isEmpty()) {
+            return cache;
+        }
+        Map<Long, StudentProfile> profileByUser = studentProfileRepository.findByUserIdIn(userIds).stream()
+                .collect(Collectors.toMap(StudentProfile::getUserId, p -> p, (a, b) -> a));
+        Set<Long> classIds = profileByUser.values().stream()
+                .map(StudentProfile::getClassId)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+        Map<Long, Clazz> classById = classIds.isEmpty() ? Collections.emptyMap()
+                : clazzRepository.findAllById(classIds).stream()
+                    .collect(Collectors.toMap(Clazz::getId, c -> c, (a, b) -> a));
+        Set<Long> majorIds = classById.values().stream()
+                .map(Clazz::getMajorId)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+        Map<Long, Major> majorById = majorIds.isEmpty() ? Collections.emptyMap()
+                : majorRepository.findAllById(majorIds).stream()
+                    .collect(Collectors.toMap(Major::getId, m -> m, (a, b) -> a));
+        for (Long userId : userIds) {
+            StudentProfile sp = profileByUser.get(userId);
+            Clazz clazz = sp != null && sp.getClassId() != null ? classById.get(sp.getClassId()) : null;
+            Major major = clazz != null && clazz.getMajorId() != null ? majorById.get(clazz.getMajorId()) : null;
+            cache.put(userId, new ApplicantInfo(
+                    clazz != null ? clazz.getName() : null,
+                    major != null ? major.getName() : null,
+                    clazz != null ? clazz.getGrade() : null));
+        }
+        return cache;
+    }
+
     private ApplicantInfo buildApplicantInfo(Long applicantId) {
         StudentProfile sp = studentProfileRepository.findByUserId(applicantId).orElse(null);
         Long classId = sp != null ? sp.getClassId() : null;
@@ -1376,6 +1536,14 @@ public class AuditTaskService {
             return null;
         }
         return semesterRepository.findById(semesterId).map(s -> s.getName()).orElse(null);
+    }
+
+    /** 学期名称按请求缓存，列表页多条记录通常只涉及少数几个学期。 */
+    private String cachedSemesterName(Long semesterId, Map<Long, String> cache) {
+        if (semesterId == null) {
+            return null;
+        }
+        return cache.computeIfAbsent(semesterId, this::lookupSemesterName);
     }
 
     private String resolveLabel(String dictType, String dictCode) {
