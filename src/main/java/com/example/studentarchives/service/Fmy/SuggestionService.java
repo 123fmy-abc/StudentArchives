@@ -32,8 +32,14 @@ public class SuggestionService {
     private static final String CATEGORY_COMPETITION = "competition";
     /** 来源：管理员导入的竞赛库 */
     private static final String SOURCE_COMPETITION_LIBRARY = "competition_library";
-    /** 竞赛库导入权限码（admin 角色直通，教师需被授予该权限码） */
-    private static final String PERMISSION_COMPETITION_IMPORT = "competition:library:import";
+    /** 统一词库导入权限码（admin 角色直通，教师需被授予该权限码）；值沿用 V66 标识，避免既有授权失效 */
+    private static final String PERMISSION_LIBRARY_IMPORT = "competition:library:import";
+    /** 证书名称联想分类 */
+    private static final String CATEGORY_CERTIFICATE = "certificate";
+    /** 发证单位联想分类 */
+    private static final String CATEGORY_ISSUING_UNIT = "issuing_unit";
+    /** 来源：管理员导入的证书目录 */
+    private static final String SOURCE_CERTIFICATE_LIBRARY = "certificate_library";
 
     private final SuggestionTermRepository termRepository;
     private final UserRepository userRepository;
@@ -121,16 +127,13 @@ public class SuggestionService {
                     """),
             Map.entry("award", """
                     SELECT t.term AS term, COUNT(*) AS cnt FROM (
-                        SELECT TRIM(aa.title) AS term FROM award_applications aa
-                        WHERE aa.deleted_at IS NULL AND aa.school_id = :schoolId
-                          AND aa.status <> 0
-                          AND aa.title IS NOT NULL AND TRIM(aa.title) <> ''
-                          AND (:kw = '' OR aa.title LIKE CONCAT(:kw, '%'))
-                        UNION ALL
-                        SELECT atc.type_name FROM award_type_configs atc
-                        WHERE atc.deleted_at IS NULL AND atc.school_id = :schoolId
-                          AND atc.type_name IS NOT NULL AND TRIM(atc.type_name) <> ''
-                          AND (:kw = '' OR atc.type_name LIKE CONCAT(:kw, '%'))
+                        SELECT TRIM(s.scholarship_name) AS term
+                        FROM archive_scholarships s
+                        JOIN archives a ON a.id = s.archive_id AND a.deleted_at IS NULL
+                        WHERE s.deleted_at IS NULL AND a.school_id = :schoolId
+                          AND a.status <> 0
+                          AND s.scholarship_name IS NOT NULL AND TRIM(s.scholarship_name) <> ''
+                          AND (:kw = '' OR s.scholarship_name LIKE CONCAT(:kw, '%'))
                     ) t GROUP BY t.term ORDER BY cnt DESC, t.term ASC LIMIT 300
                     """),
             Map.entry("certificate", """
@@ -152,12 +155,6 @@ public class SuggestionService {
                           AND a.status <> 0
                           AND c.issuing_unit IS NOT NULL AND TRIM(c.issuing_unit) <> ''
                           AND (:kw = '' OR c.issuing_unit LIKE CONCAT(:kw, '%'))
-                        UNION ALL
-                        SELECT TRIM(aa.issuing_unit) FROM award_applications aa
-                        WHERE aa.deleted_at IS NULL AND aa.school_id = :schoolId
-                          AND aa.status <> 0
-                          AND aa.issuing_unit IS NOT NULL AND TRIM(aa.issuing_unit) <> ''
-                          AND (:kw = '' OR aa.issuing_unit LIKE CONCAT(:kw, '%'))
                     ) t GROUP BY t.term ORDER BY cnt DESC, t.term ASC LIMIT 300
                     """),
             Map.entry("department", """
@@ -273,43 +270,109 @@ public class SuggestionService {
                 .collect(Collectors.toList());
     }
 
-    // ==================== 管理端：竞赛库导入 ====================
+    // ==================== 管理端：输入联想词库导入 ====================
 
     /**
-     * 管理员/教师导入本校竞赛库（仅识别「竞赛名称」一列）。
+     * 统一导入本校输入联想词库（竞赛库 / 证书目录）。
      * <p>
-     * 文件优先按表头定位「竞赛名称」列；定位不到时按第一列读取并跳过序号等纯数字单元格。
-     * 词条按归一化文本去重后写入 {@code suggestion_terms}（source=competition_library），
-     * 已存在则刷新展示文本并启用。
+     * 扫描前 10 行表头自动识别类型：「竞赛名称」→ 竞赛库，「证书名称」→ 证书目录
+     * （同时提取「发证机构 / 发证单位」列作为发证单位词条）；两者同时出现时必须通过
+     * {@code type} 显式指定。
      *
      * @param operatorId 当前操作人用户 ID
-     * @param file       竞赛库文件（.xlsx / .csv）
+     * @param file       词库文件（.xlsx / .csv）
+     * @param type       可选，competition / certificate（兼容中文「竞赛」「证书」）
      * @return 导入结果
      */
     @CacheEvict(cacheNames = "suggestions", allEntries = true)
     @Transactional
-    public CompetitionImportResponse importCompetitionLibrary(Long operatorId, MultipartFile file) {
-        adminAuthService.requireAdminOrPermission(operatorId, PERMISSION_COMPETITION_IMPORT);
+    public LibraryImportResponse importLibrary(Long operatorId, MultipartFile file, String type) {
+        adminAuthService.requireAdminOrPermission(operatorId, PERMISSION_LIBRARY_IMPORT);
         Long schoolId = adminAuthService.getOperatorSchoolId(operatorId);
 
         if (file == null || file.isEmpty()) {
-            throw new BusinessException(ResultCode.PARAM_MISSING, "请上传竞赛库文件");
+            throw new BusinessException(ResultCode.PARAM_MISSING, "请上传词库文件");
         }
         String extension = extractExtension(file.getOriginalFilename());
         if (!GradeImportFileParser.EXT_XLSX.equalsIgnoreCase(extension)
                 && !GradeImportFileParser.EXT_CSV.equalsIgnoreCase(extension)) {
             throw new BusinessException(ResultCode.FILE_FORMAT_ERROR, "不支持的文件格式，仅支持 .xlsx / .csv");
         }
-
         byte[] bytes;
         try {
             bytes = file.getBytes();
         } catch (IOException e) {
             throw new BusinessException(ResultCode.FILE_FORMAT_ERROR, "文件读取失败: " + e.getMessage());
         }
-
         List<List<String>> rows = fileParser.parseRows(bytes, extension);
-        // 归一化词条 → 展示词条（文件内先按归一化去重）
+        String resolvedType = resolveLibraryType(rows, type);
+
+        if (CATEGORY_CERTIFICATE.equals(resolvedType)) {
+            CertificateImportResponse result = importCertificateRows(schoolId, rows);
+            return new LibraryImportResponse(resolvedType, result.totalCount(), result.insertCount(),
+                    result.updateCount(), result.issuingUnitCount(), result.issuingUnitInsertCount(),
+                    result.issuingUnitUpdateCount(), result.schoolId());
+        }
+        CompetitionImportResponse result = importCompetitionRows(schoolId, rows);
+        return new LibraryImportResponse(resolvedType, result.totalCount(), result.insertCount(),
+                result.updateCount(), null, null, null, result.schoolId());
+    }
+
+    /**
+     * 判定导入类型：{@code type} 显式优先；未指定时按前 10 行表头推断。
+     */
+    private String resolveLibraryType(List<List<String>> rows, String type) {
+        if (type != null && !type.isBlank()) {
+            String value = type.trim().toLowerCase();
+            if ("竞赛".equals(value)) {
+                return CATEGORY_COMPETITION;
+            }
+            if ("证书".equals(value)) {
+                return CATEGORY_CERTIFICATE;
+            }
+            if (CATEGORY_COMPETITION.equals(value) || CATEGORY_CERTIFICATE.equals(value)) {
+                return value;
+            }
+            throw new BusinessException(ResultCode.DATA_VALIDATION_FAILED, "type 仅支持 competition / certificate");
+        }
+        boolean hasCompetition = false;
+        boolean hasCertificate = false;
+        int scanLimit = Math.min(rows.size(), 10);
+        for (int r = 0; r < scanLimit; r++) {
+            for (String cell : rows.get(r)) {
+                if (cell == null) {
+                    continue;
+                }
+                String text = cell.replace(" ", "");
+                if (text.contains("竞赛名称")) {
+                    hasCompetition = true;
+                }
+                if (text.contains("证书名称")) {
+                    hasCertificate = true;
+                }
+            }
+        }
+        if (hasCompetition && hasCertificate) {
+            throw new BusinessException(ResultCode.DATA_VALIDATION_FAILED,
+                    "文件中同时存在「竞赛名称」与「证书名称」表头，请通过 type 指定导入类型");
+        }
+        if (hasCompetition) {
+            return CATEGORY_COMPETITION;
+        }
+        if (hasCertificate) {
+            return CATEGORY_CERTIFICATE;
+        }
+        throw new BusinessException(ResultCode.DATA_VALIDATION_FAILED,
+                "未识别到「竞赛名称」或「证书名称」表头，请通过 type 指定导入类型");
+    }
+
+    /**
+     * 导入本校竞赛库词条（识别「竞赛名称」列，无表头时取第一列）。
+     * <p>
+     * 词条按归一化文本去重后写入 {@code suggestion_terms}（source=competition_library），
+     * 已存在则刷新展示文本并启用。
+     */
+    private CompetitionImportResponse importCompetitionRows(Long schoolId, List<List<String>> rows) {
         Map<String, String> names = extractCompetitionNames(rows);
         if (names.isEmpty()) {
             throw new BusinessException(ResultCode.DATA_VALIDATION_FAILED,
@@ -319,40 +382,11 @@ public class SuggestionService {
         int inserted = 0;
         int updated = 0;
         for (Map.Entry<String, String> entry : names.entrySet()) {
-            String normalized = entry.getKey();
-            String term = entry.getValue();
-            Optional<SuggestionTerm> existing = termRepository
-                    .findBySchoolIdAndCategoryAndNormalizedTerm(schoolId, CATEGORY_COMPETITION, normalized);
-            if (existing.isPresent()) {
-                SuggestionTerm target = existing.get();
-                boolean changed = false;
-                if (!term.equals(target.getTerm())) {
-                    target.setTerm(term);
-                    changed = true;
-                }
-                if (!SOURCE_COMPETITION_LIBRARY.equals(target.getSource())) {
-                    target.setSource(SOURCE_COMPETITION_LIBRARY);
-                    changed = true;
-                }
-                if (!Integer.valueOf(1).equals(target.getStatus())) {
-                    target.setStatus(1);
-                    changed = true;
-                }
-                if (changed) {
-                    termRepository.save(target);
-                    updated++;
-                }
-            } else {
-                SuggestionTerm created = new SuggestionTerm();
-                created.setSchoolId(schoolId);
-                created.setCategory(CATEGORY_COMPETITION);
-                created.setTerm(term);
-                created.setNormalizedTerm(normalized);
-                created.setSource(SOURCE_COMPETITION_LIBRARY);
-                created.setUsageCount(0);
-                created.setStatus(1);
-                termRepository.save(created);
+            int state = upsertTerm(schoolId, CATEGORY_COMPETITION, SOURCE_COMPETITION_LIBRARY, entry);
+            if (state == 1) {
                 inserted++;
+            } else if (state == 2) {
+                updated++;
             }
         }
         return new CompetitionImportResponse(names.size(), inserted, updated, schoolId);
@@ -406,6 +440,83 @@ public class SuggestionService {
         names.putIfAbsent(normalize(name), name);
     }
 
+    /**
+     * 导入本校证书目录：同时写入「证书名称」与「发证单位」两类词条。
+     */
+    private CertificateImportResponse importCertificateRows(Long schoolId, List<List<String>> rows) {
+        CertificateRows extracted = extractCertificateRows(rows);
+        if (extracted.certificates().isEmpty()) {
+            throw new BusinessException(ResultCode.DATA_VALIDATION_FAILED,
+                    "未识别到证书名称，请确认文件包含「证书名称」表头");
+        }
+
+        int inserted = 0;
+        int updated = 0;
+        for (Map.Entry<String, String> entry : extracted.certificates().entrySet()) {
+            int state = upsertTerm(schoolId, CATEGORY_CERTIFICATE, SOURCE_CERTIFICATE_LIBRARY, entry);
+            if (state == 1) {
+                inserted++;
+            } else if (state == 2) {
+                updated++;
+            }
+        }
+        int unitInserted = 0;
+        int unitUpdated = 0;
+        for (Map.Entry<String, String> entry : extracted.issuingUnits().entrySet()) {
+            int state = upsertTerm(schoolId, CATEGORY_ISSUING_UNIT, SOURCE_CERTIFICATE_LIBRARY, entry);
+            if (state == 1) {
+                unitInserted++;
+            } else if (state == 2) {
+                unitUpdated++;
+            }
+        }
+        return new CertificateImportResponse(extracted.certificates().size(), inserted, updated,
+                extracted.issuingUnits().size(), unitInserted, unitUpdated, schoolId);
+    }
+
+    /**
+     * 写入或刷新单个词条。
+     *
+     * @return 0=无变化 1=新增 2=更新
+     */
+    private int upsertTerm(Long schoolId, String category, String source, Map.Entry<String, String> entry) {
+        String normalized = entry.getKey();
+        String term = entry.getValue();
+        Optional<SuggestionTerm> existing = termRepository
+                .findBySchoolIdAndCategoryAndNormalizedTerm(schoolId, category, normalized);
+        if (existing.isPresent()) {
+            SuggestionTerm target = existing.get();
+            boolean changed = false;
+            if (!term.equals(target.getTerm())) {
+                target.setTerm(term);
+                changed = true;
+            }
+            if (!source.equals(target.getSource())) {
+                target.setSource(source);
+                changed = true;
+            }
+            if (!Integer.valueOf(1).equals(target.getStatus())) {
+                target.setStatus(1);
+                changed = true;
+            }
+            if (changed) {
+                termRepository.save(target);
+                return 2;
+            }
+            return 0;
+        }
+        SuggestionTerm created = new SuggestionTerm();
+        created.setSchoolId(schoolId);
+        created.setCategory(category);
+        created.setTerm(term);
+        created.setNormalizedTerm(normalized);
+        created.setSource(source);
+        created.setUsageCount(0);
+        created.setStatus(1);
+        termRepository.save(created);
+        return 1;
+    }
+
     /** 提取小写扩展名（不含点） */
     private String extractExtension(String filename) {
         if (filename == null) {
@@ -435,6 +546,88 @@ public class SuggestionService {
         return sb.toString();
     }
 
+    /**
+     * 从原始单元格矩阵提取证书名称与发证单位。
+     * <p>前 10 行内查找包含「证书名称」的表头并以其所在列取值，同时查找「发证机构 / 发证单位」列；
+     * 未找到表头时退化为第一列证书名称、第二列发证机构。
+     */
+    private CertificateRows extractCertificateRows(List<List<String>> rows) {
+        Map<String, String> certificates = new LinkedHashMap<>();
+        Map<String, String> issuingUnits = new LinkedHashMap<>();
+        int headerRow = -1;
+        int nameColumn = 0;
+        int unitColumn = -1;
+        int scanLimit = Math.min(rows.size(), 10);
+        for (int r = 0; r < scanLimit && headerRow < 0; r++) {
+            List<String> row = rows.get(r);
+            for (int c = 0; c < row.size(); c++) {
+                String cell = row.get(c);
+                if (cell != null && cell.replace(" ", "").contains("证书名称")) {
+                    headerRow = r;
+                    nameColumn = c;
+                    break;
+                }
+            }
+        }
+        if (headerRow >= 0) {
+            List<String> header = rows.get(headerRow);
+            for (int c = 0; c < header.size(); c++) {
+                String cell = header.get(c);
+                if (cell == null) {
+                    continue;
+                }
+                String text = cell.replace(" ", "");
+                if (text.contains("发证机构") || text.contains("发证单位")) {
+                    unitColumn = c;
+                    break;
+                }
+            }
+            for (int r = headerRow + 1; r < rows.size(); r++) {
+                List<String> row = rows.get(r);
+                addCertificateName(certificates, nameColumn < row.size() ? row.get(nameColumn) : null);
+                if (unitColumn >= 0) {
+                    addIssuingUnit(issuingUnits, unitColumn < row.size() ? row.get(unitColumn) : null);
+                }
+            }
+        } else {
+            for (List<String> row : rows) {
+                addCertificateName(certificates, row.isEmpty() ? null : row.get(0));
+                addIssuingUnit(issuingUnits, row.size() < 2 ? null : row.get(1));
+            }
+        }
+        return new CertificateRows(certificates, issuingUnits);
+    }
+
+    /** 登记一个证书名称：去空白、跳过空值/序号/表头，按归一化文本去重 */
+    private void addCertificateName(Map<String, String> certificates, String raw) {
+        if (raw == null) {
+            return;
+        }
+        String name = raw.trim();
+        if (name.isEmpty() || "序号".equals(name) || name.contains("证书名称")) {
+            return;
+        }
+        if (name.chars().allMatch(Character::isDigit)) {
+            return;
+        }
+        certificates.putIfAbsent(normalize(name), name);
+    }
+
+    /** 登记一个发证单位：去空白、跳过空值/序号/表头，按归一化文本去重 */
+    private void addIssuingUnit(Map<String, String> issuingUnits, String raw) {
+        if (raw == null) {
+            return;
+        }
+        String unit = raw.trim();
+        if (unit.isEmpty() || "序号".equals(unit) || unit.contains("发证机构") || unit.contains("发证单位")) {
+            return;
+        }
+        if (unit.chars().allMatch(Character::isDigit)) {
+            return;
+        }
+        issuingUnits.putIfAbsent(normalize(unit), unit);
+    }
+
     /** 匹配档位：0=精确 1=前缀 2=其他（入参均为归一化文本） */
     private static int rank(String normalizedTerm, String kw) {
         if (normalizedTerm.equals(kw)) {
@@ -451,6 +644,38 @@ public class SuggestionService {
      * @param updateCount 更新词条数
      * @param schoolId    写入的学校 ID
      */
-    public record CompetitionImportResponse(int totalCount, int insertCount, int updateCount, Long schoolId) {
+    /**
+     * 竞赛库导入结果（统一入口内部使用）
+     */
+    private record CompetitionImportResponse(int totalCount, int insertCount, int updateCount, Long schoolId) {
+    }
+
+    /** 证书目录解析结果（归一化文本 → 展示文本） */
+    private record CertificateRows(Map<String, String> certificates, Map<String, String> issuingUnits) {
+    }
+
+    /**
+     * 证书目录导入结果
+     */
+    private record CertificateImportResponse(int totalCount, int insertCount, int updateCount,
+                                             int issuingUnitCount, int issuingUnitInsertCount,
+                                             int issuingUnitUpdateCount, Long schoolId) {
+    }
+
+    /**
+     * 统一词库导入结果（竞赛库不包含发证单位字段，对应三项为 null）
+     *
+     * @param type                   实际识别的类型：competition / certificate
+     * @param totalCount             识别到的词条数（已去重）
+     * @param insertCount            新增词条数
+     * @param updateCount            更新词条数
+     * @param issuingUnitCount       发证单位识别数（仅证书目录）
+     * @param issuingUnitInsertCount 发证单位新增数（仅证书目录）
+     * @param issuingUnitUpdateCount 发证单位更新数（仅证书目录）
+     * @param schoolId               写入的学校 ID
+     */
+    public record LibraryImportResponse(String type, int totalCount, int insertCount, int updateCount,
+                                        Integer issuingUnitCount, Integer issuingUnitInsertCount,
+                                        Integer issuingUnitUpdateCount, Long schoolId) {
     }
 }
