@@ -691,8 +691,11 @@ public class ApplicationService {
         }
         audit.setDraftSavedAt(now);
 
+        // 是否从草稿提交（isDraft=0）；提交时才允许为成果墙草稿补建扩展表记录
+        boolean submit = body.containsKey("isDraft") && toInt(body.get("isDraft")) == 0;
+
         // 更新扩展表（仅更新 body 中提供的字段）
-        updateExtension(archive.getArchiveType(), archiveId, body);
+        updateExtension(archive.getArchiveType(), archiveId, body, submit);
 
         // 佐证材料：自动保存/从草稿提交时按 evidenceFileIds 增量绑定
         // （bindFile 幂等，已绑定本档案的文件直接放行，草稿重复保存不会报错）
@@ -701,7 +704,6 @@ public class ApplicationService {
         }
 
         // 如果从草稿提交，更新状态
-        boolean submit = body.containsKey("isDraft") && toInt(body.get("isDraft")) == 0;
         if (submit) {
             // 从草稿提交：与直接提交口径一致，获得时间必须落在所选学期内且不晚于当前日期
             requireArchiveEventTimeInSemester(archive, false);
@@ -921,7 +923,7 @@ public class ApplicationService {
         archiveRepository.save(original);
 
         // 扩展表原地合并修改字段
-        updateExtension(original.getArchiveType(), original.getId(), body);
+        updateExtension(original.getArchiveType(), original.getId(), body, !draft);
         // 更正并提交时，按合并后的实际时间字段校验学期区间
         requireArchiveEventTimeInSemester(original, draft);
 
@@ -1002,7 +1004,7 @@ public class ApplicationService {
 
         // 更新扩展表（按字段名映射）+ 重新绑定附件 + 版本留痕 + 表单快照
         Map<String, Object> extFields = objectMapper.convertValue(req, Map.class);
-        updateExtension(archiveType, archive.getId(), extFields);
+        updateExtension(archiveType, archive.getId(), extFields, !draft);
         bindFiles(toLongList(extFields.get("evidenceFileIds")), userId, archive.getId());
         writeArchiveVersion(archive, userId);
         writeFormSnapshot(template, archive.getSchoolId(), archiveType, archive.getId(), req, userId);
@@ -1156,7 +1158,10 @@ public class ApplicationService {
         }
     }
 
-    /** 提交态必填校验：各类申报正式提交时佐证材料至少上传 1 个文件；草稿放行 */
+    /**
+     * 提交态必填校验：各类申报正式提交时佐证材料至少上传 1 个文件；草稿放行。
+     * 从成果墙选择的证书文件会作为 evidenceFileIds 传入，与普通佐证材料口径一致。
+     */
     private void requireEvidenceOnSubmit(boolean draft, List<Long> evidenceFileIds) {
         if (draft) return;
         if (evidenceFileIds == null || evidenceFileIds.isEmpty()) {
@@ -1382,6 +1387,11 @@ public class ApplicationService {
                 && bizType.equals(relation.getBizType()) && bizId.equals(relation.getBizId())) {
             return relation;
         }
+        // 成果墙证书文件：复制一份绑定到申报，证书自身仍保留原文件（成果墙封面不受影响）
+        if (fileStatus == FileStatusEnum.BOUND
+                && AttachmentBizTypeEnum.ACHIEVEMENT_CERTIFICATE.getValue().equals(relation.getBizType())) {
+            return copyCertificateFile(relation, userId, bizType, bizId);
+        }
         if (fileStatus == null || !fileStatus.isBindable()) {
             throw new BusinessException(ResultCode.BIZ_STATUS_NOT_OPERABLE, "文件已关联，不能重复绑定");
         }
@@ -1390,6 +1400,37 @@ public class ApplicationService {
         relation.setFileStatus(FileStatusEnum.BOUND.getValue());
         relation.setTempExpireAt(null);
         return attachmentRelationRepository.save(relation);
+    }
+
+    /**
+     * 把成果墙证书文件复制为申报附件（共享同一 OSS 对象，按 file_path 去重保证幂等）。
+     * <p>
+     * 申报页「从成果墙选择」后，前端把证书的 evidenceFileIds 直接放进申报请求即可，
+     * 无需新增 certificateId 参数，也不会把证书自身的文件移走。
+     */
+    private AttachmentRelation copyCertificateFile(AttachmentRelation source, Long userId,
+                                                   String bizType, Long bizId) {
+        Optional<AttachmentRelation> existing = attachmentRelationRepository
+                .findByBizTypeAndBizId(bizType, bizId).stream()
+                .filter(f -> Objects.equals(f.getFilePath(), source.getFilePath()))
+                .findFirst();
+        if (existing.isPresent()) {
+            return existing.get();
+        }
+        AttachmentRelation copy = new AttachmentRelation();
+        copy.setUserId(userId);
+        copy.setBizType(bizType);
+        copy.setBizId(bizId);
+        copy.setFileCategory(source.getFileCategory());
+        copy.setOriginalName(source.getOriginalName());
+        copy.setFilePath(source.getFilePath());
+        copy.setFileSize(source.getFileSize());
+        copy.setMimeType(source.getMimeType());
+        copy.setDisk(source.getDisk());
+        copy.setConvertStatus(source.getConvertStatus() == null ? 0 : source.getConvertStatus());
+        copy.setSortOrder(source.getSortOrder() == null ? 0 : source.getSortOrder());
+        copy.setFileStatus(FileStatusEnum.BOUND.getValue());
+        return attachmentRelationRepository.save(copy);
     }
 
     private void writeArchiveVersion(Archive archive, Long userId) {
@@ -1461,17 +1502,22 @@ public class ApplicationService {
     }
 
     @SuppressWarnings("unchecked")
-    private void updateExtension(String archiveType, Long archiveId, Map<String, Object> body) {
+    private void updateExtension(String archiveType, Long archiveId, Map<String, Object> body, boolean createIfMissing) {
         switch (archiveType) {
             case "academic_competition" -> {
-                competitionRepository.findByArchiveId(archiveId).ifPresent(ext -> {
+                ArchiveCompetition ext = competitionRepository.findByArchiveId(archiveId).orElse(null);
+                if (ext == null && createIfMissing) {
+                    ext = new ArchiveCompetition();
+                    ext.setArchiveId(archiveId);
+                }
+                if (ext != null) {
                     if (body.containsKey("competitionName")) ext.setCompetitionName((String) body.get("competitionName"));
                     if (body.containsKey("competitionType")) ext.setCompetitionType((String) body.get("competitionType"));
                     if (body.containsKey("awardLevel")) ext.setAwardLevel((String) body.get("awardLevel"));
                     if (body.containsKey("participantRole")) ext.setParticipantRole((String) body.get("participantRole"));
                     if (body.containsKey("certificateNo")) ext.setCertificateNo((String) body.get("certificateNo"));
                     competitionRepository.save(ext);
-                });
+                }
             }
             case "scholarship" -> {
                 scholarshipRepository.findByArchiveId(archiveId).ifPresent(ext -> {
@@ -1492,7 +1538,12 @@ public class ApplicationService {
                 });
             }
             case "academic_research" -> {
-                researchRepository.findByArchiveId(archiveId).ifPresent(ext -> {
+                ArchiveResearch ext = researchRepository.findByArchiveId(archiveId).orElse(null);
+                if (ext == null && createIfMissing) {
+                    ext = new ArchiveResearch();
+                    ext.setArchiveId(archiveId);
+                }
+                if (ext != null) {
                     if (body.containsKey("projectName")) ext.setProjectName((String) body.get("projectName"));
                     if (body.containsKey("projectLevel")) ext.setProjectLevel((String) body.get("projectLevel"));
                     if (body.containsKey("projectType")) ext.setProjectType((String) body.get("projectType"));
@@ -1502,17 +1553,22 @@ public class ApplicationService {
                     requireDateRange(ext.getStartDate(), ext.getEndDate(), "开始日期", "结束日期");
                     requireNotFuture(ext.getEndDate(), "结束日期");
                     researchRepository.save(ext);
-                });
+                }
             }
             case "honor_certificate" -> {
-                certificateRepository.findByArchiveId(archiveId).ifPresent(ext -> {
+                ArchiveCertificate ext = certificateRepository.findByArchiveId(archiveId).orElse(null);
+                if (ext == null && createIfMissing) {
+                    ext = new ArchiveCertificate();
+                    ext.setArchiveId(archiveId);
+                }
+                if (ext != null) {
                     if (body.containsKey("certificateType")) ext.setCertificateType((String) body.get("certificateType"));
                     if (body.containsKey("certificateName")) ext.setCertificateName((String) body.get("certificateName"));
                     if (body.containsKey("certificateNo")) ext.setCertificateNo((String) body.get("certificateNo"));
                     if (body.containsKey("issuingUnit")) ext.setIssuingUnit((String) body.get("issuingUnit"));
                     if (body.containsKey("validUntil")) ext.setValidUntil(parseDate((String) body.get("validUntil")));
                     certificateRepository.save(ext);
-                });
+                }
             }
             case "internship" -> {
                 internshipRepository.findByArchiveId(archiveId).ifPresent(ext -> {
@@ -1535,16 +1591,26 @@ public class ApplicationService {
                 });
             }
             case "training_project" -> {
-                trainingProjectRepository.findByArchiveId(archiveId).ifPresent(ext -> {
+                ArchiveTrainingProject ext = trainingProjectRepository.findByArchiveId(archiveId).orElse(null);
+                if (ext == null && createIfMissing) {
+                    ext = new ArchiveTrainingProject();
+                    ext.setArchiveId(archiveId);
+                }
+                if (ext != null) {
                     if (body.containsKey("projectName")) ext.setProjectName((String) body.get("projectName"));
                     if (body.containsKey("projectContent")) ext.setProjectContent((String) body.get("projectContent"));
                     if (body.containsKey("startDate")) ext.setStartDate(parseDate((String) body.get("startDate")));
                     if (body.containsKey("endDate")) ext.setEndDate(parseDate((String) body.get("endDate")));
                     trainingProjectRepository.save(ext);
-                });
+                }
             }
             case "social_practice" -> {
-                socialPracticeRepository.findByArchiveId(archiveId).ifPresent(ext -> {
+                ArchiveSocialPractice ext = socialPracticeRepository.findByArchiveId(archiveId).orElse(null);
+                if (ext == null && createIfMissing) {
+                    ext = new ArchiveSocialPractice();
+                    ext.setArchiveId(archiveId);
+                }
+                if (ext != null) {
                     if (body.containsKey("activityName")) ext.setActivityName((String) body.get("activityName"));
                     if (body.containsKey("practiceLocation")) ext.setPracticeLocation((String) body.get("practiceLocation"));
                     if (body.containsKey("practiceUnit")) ext.setPracticeUnit((String) body.get("practiceUnit"));
@@ -1557,7 +1623,7 @@ public class ApplicationService {
                         ext.setVolunteerHours(hours);
                     }
                     socialPracticeRepository.save(ext);
-                });
+                }
             }
             case "book_review" -> {
                 bookReviewRepository.findByArchiveId(archiveId).ifPresent(ext -> {

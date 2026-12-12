@@ -14,6 +14,7 @@ import lombok.Getter;
 public enum AttachmentBizTypeEnum {
 
     ARCHIVE("archive", "档案"),
+    ACHIEVEMENT_CERTIFICATE("achievement_certificate", "成果墙证书"),
     AWARD("award", "奖项"),
     CAREER_PLAN("career_plan", "职业规划"),
     CAREER_ACTION("career_action", "职业规划行动"),

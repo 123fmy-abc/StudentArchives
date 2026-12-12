@@ -1,20 +1,26 @@
 package com.example.studentarchives.service.Lzw;
 
 import com.example.studentarchives.common.ResultCode;
+import com.example.studentarchives.dto.Lzw.achievement.request.AchievementSaveRequest;
 import com.example.studentarchives.dto.Lzw.achievement.response.AchievementDetailResponse;
 import com.example.studentarchives.dto.Lzw.achievement.response.AchievementDownloadTicketResponse;
 import com.example.studentarchives.dto.Lzw.achievement.response.AchievementListItemResponse;
 import com.example.studentarchives.dto.Lzw.achievement.response.AchievementListResponse;
-import com.example.studentarchives.entity.archive.*;
+import com.example.studentarchives.entity.archive.AchievementCertificate;
 import com.example.studentarchives.entity.file.AttachmentRelation;
 import com.example.studentarchives.entity.foundation.Dictionary;
 import com.example.studentarchives.entity.org.Semester;
 import com.example.studentarchives.entity.user.User;
-import com.example.studentarchives.enums.ApplyStatusEnum;
 import com.example.studentarchives.enums.AttachmentBizTypeEnum;
+import com.example.studentarchives.enums.FileStatusEnum;
 import com.example.studentarchives.exception.BusinessException;
-import com.example.studentarchives.repository.*;
+import com.example.studentarchives.repository.AchievementCertificateRepository;
+import com.example.studentarchives.repository.AttachmentRelationRepository;
+import com.example.studentarchives.repository.DictionaryRepository;
+import com.example.studentarchives.repository.SemesterRepository;
+import com.example.studentarchives.repository.UserRepository;
 import com.example.studentarchives.service.Fmy.CommonService;
+import com.example.studentarchives.service.Fmy.OssFileService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -29,20 +35,22 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
- * 成果墙服务
+ * 成果墙服务（证书集合）
  * <p>
- * 成果墙以 archives 主表为数据源，按 archive_type 映射到前端分类，
- * 详情补充字段从 archive_* 扩展表读取，附件来自 file_uploads（biz_type=archive）。
+ * 成果墙是独立的证书集合，数据源为 {@code achievement_certificates} +
+ * {@code file_uploads}（{@code biz_type='achievement_certificate'}），
+ * <strong>不与 archives 共用记录</strong>：只有学生手动上传的证书才会展示在墙上。
  * <p>
- * 说明：当前仓库没有独立的成果表，成果墙是档案数据的只读聚合视图。
- * 学生自传证书（POST）与材料完整性判定不在本次实现范围内。
+ * 申报时从成果墙选择证书，凭详情返回的 {@code certificateId}/{@code extra}/
+ * {@code evidenceFileIds} 带出证书信息；申报接口提交成功后把证书标记为「已申报」
+ * 并关联 {@code archive_id}，一条证书最多用于一条申报。
  */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class AchievementService {
 
-    private static final String BIZ_TYPE_ARCHIVE = AttachmentBizTypeEnum.ARCHIVE.getValue();
+    private static final String BIZ_TYPE_CERTIFICATE = AttachmentBizTypeEnum.ACHIEVEMENT_CERTIFICATE.getValue();
 
     private static final DateTimeFormatter ISO_DATETIME =
             DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss");
@@ -65,46 +73,28 @@ public class AchievementService {
             CATEGORY_OTHER, "其他"
     );
 
-    private static final Map<String, String> MATERIAL_LABELS = Map.of(
-            "archived", "已归档",
-            "missing", "缺材料",
-            "pending", "待审核"
-    );
-
-    private final ArchiveRepository archiveRepository;
+    private final AchievementCertificateRepository certificateRepository;
     private final AttachmentRelationRepository attachmentRelationRepository;
     private final SemesterRepository semesterRepository;
     private final UserRepository userRepository;
     private final DictionaryRepository dictionaryRepository;
     private final CommonService commonService;
-
-    private final ArchiveCompetitionRepository competitionRepository;
-    private final ArchiveScholarshipRepository scholarshipRepository;
-    private final ArchiveInnovationRepository innovationRepository;
-    private final ArchiveResearchRepository researchRepository;
-    private final ArchiveCertificateRepository certificateRepository;
-    private final ArchiveInternshipRepository internshipRepository;
-    private final ArchiveOrganizationRepository organizationRepository;
-    private final ArchiveTrainingProjectRepository trainingProjectRepository;
-    private final ArchiveSocialPracticeRepository socialPracticeRepository;
-    private final ArchiveBookReviewRepository bookReviewRepository;
+    private final OssFileService ossFileService;
 
     // ==================== 列表 ====================
 
     @Transactional(readOnly = true)
-    public AchievementListResponse list(String category, String status, String tag, Long semesterId,
+    public AchievementListResponse list(String category, Long semesterId,
                                         String keyword, String sort, int page, int perPage, Long userId) {
-        List<Archive> all = archiveRepository.findByUserId(userId);
+        List<AchievementCertificate> all = certificateRepository.findByUserId(userId);
 
         int safePage = Math.max(page, 1);
         int safePerPage = Math.min(Math.max(perPage, 1), 50);
 
-        List<Archive> filtered = all.stream()
-                .filter(a -> matchesCategory(a, category))
-                .filter(a -> matchesStatus(a, status))
-                .filter(a -> matchesTag(a, tag))
-                .filter(a -> semesterId == null || semesterId.equals(a.getSemesterId()))
-                .filter(a -> matchesKeyword(a, keyword))
+        List<AchievementCertificate> filtered = all.stream()
+                .filter(c -> matchesCategory(c, category))
+                .filter(c -> semesterId == null || semesterId.equals(c.getSemesterId()))
+                .filter(c -> matchesKeyword(c, keyword))
                 .sorted(comparatorOf(sort))
                 .toList();
 
@@ -112,21 +102,20 @@ public class AchievementService {
         int totalPages = total == 0 ? 0 : (total + safePerPage - 1) / safePerPage;
         int from = Math.min((safePage - 1) * safePerPage, total);
         int to = Math.min(from + safePerPage, total);
-        List<Archive> pageItems = filtered.subList(from, to);
+        List<AchievementCertificate> pageItems = filtered.subList(from, to);
 
-        ChildData children = loadChildren(pageItems.stream().map(Archive::getId).toList());
-        Map<Long, Integer> fileCounts = loadFileCounts(pageItems.stream().map(Archive::getId).toList());
-        Map<Long, String> semesterNames = loadSemesterNames(all);
+        List<Long> pageIds = pageItems.stream().map(AchievementCertificate::getId).toList();
+        Map<Long, Integer> fileCounts = loadFileCounts(pageIds);
+        Map<Long, AttachmentRelation> covers = loadCovers(pageIds);
         DictCache dict = new DictCache();
 
         List<AchievementListItemResponse> items = pageItems.stream()
-                .map(a -> toListItem(a, children, fileCounts, semesterNames, dict))
+                .map(c -> toListItem(c, fileCounts, covers, dict))
                 .toList();
 
         return AchievementListResponse.builder()
                 .list(items)
                 .counts(buildCounts(all))
-                .statusCounts(buildStatusCounts(all))
                 .pagination(AchievementListResponse.Pagination.builder()
                         .page(safePage)
                         .perPage(safePerPage)
@@ -140,48 +129,131 @@ public class AchievementService {
 
     @Transactional(readOnly = true)
     public AchievementDetailResponse detail(String id, Long userId) {
-        Archive archive = findOwnedArchive(id, userId);
-        ChildData children = loadChildren(List.of(archive.getId()));
-        Map<Long, String> semesterNames = loadSemesterNames(List.of(archive));
-        Extra extra = extraOf(archive, children, new DictCache());
+        AchievementCertificate cert = findOwnedCertificate(id, userId);
+        List<AttachmentRelation> files = filesOf(cert.getId());
+        Map<Long, String> semesterNames = loadSemesterNames(List.of(cert));
+        DictCache dict = new DictCache();
 
-        List<AttachmentRelation> files = attachmentRelationRepository
-                .findByBizTypeAndBizId(BIZ_TYPE_ARCHIVE, archive.getId());
+        String semesterId = cert.getSemesterId() == null ? null : String.valueOf(cert.getSemesterId());
+        String semesterName = cert.getSemesterId() == null ? null : semesterNames.get(cert.getSemesterId());
+        String level = dict.label(cert.getAwardLevel(), "award_level");
+        String role = dict.label(cert.getParticipantRole(), "participant_role");
 
-        String semesterId = archive.getSemesterId() == null ? null : String.valueOf(archive.getSemesterId());
-        String semesterName = semesterNames.get(archive.getSemesterId());
-
-        List<AchievementDetailResponse.FieldInfo> fields = buildDetailFields(archive, extra, semesterName);
+        List<Long> evidenceFileIds = files.stream().map(AttachmentRelation::getId).toList();
+        Map<String, Object> extra = buildPrefill(cert, evidenceFileIds);
 
         return AchievementDetailResponse.builder()
-                .id(String.valueOf(archive.getId()))
-                .title(archive.getTitle())
-                .category(categoryOf(archive.getArchiveType()))
-                .categoryLabel(CATEGORY_LABELS.get(categoryOf(archive.getArchiveType())))
-                .level(extra.level)
-                .issuer(extra.issuer)
-                .eventAt(formatDate(extra.eventDate != null ? extra.eventDate : archive.getObtainedAt()))
-                .description(extra.description)
+                .id(String.valueOf(cert.getId()))
+                .title(cert.getTitle())
+                .category(categoryOf(cert))
+                .categoryLabel(CATEGORY_LABELS.get(categoryOf(cert)))
+                .level(level)
+                .issuer(nvl(cert.getIssuer()))
+                .certificateNo(nvl(cert.getCertificateNo()))
+                .participantRole(role)
+                .eventAt(formatDate(cert.getEventAt()))
                 .semester(semesterId == null ? null : AchievementDetailResponse.SemesterInfo.builder()
                         .id(semesterId)
                         .name(nvl(semesterName))
                         .build())
-                .materialStatus(materialStatusOf(archive))
-                .materialLabel(MATERIAL_LABELS.get(materialStatusOf(archive)))
                 .attachments(files.stream().map(this::toAttachment).toList())
-                .fields(fields)
-                .audit(buildAudit(archive))
-                .updatedAt(formatDateTime(archive.getUpdatedAt()))
-                .tags(tagsOf(archive.getArchiveType()))
-                .version(versionOf(archive))
+                .evidenceFileIds(evidenceFileIds)
+                .extra(extra)
+                .fields(buildFields(cert, level, role, semesterName))
+                .updatedAt(formatDateTime(cert.getUpdatedAt()))
                 .build();
+    }
+
+    // ==================== 新增 / 编辑 ====================
+
+    /**
+     * 手动上传证书入墙：只写 achievement_certificates，不创建任何申报记录。
+     */
+    @Transactional
+    public AchievementDetailResponse create(AchievementSaveRequest req, Long userId) {
+        User user = loadUser(userId);
+        Long schoolId = user.getSchoolId() != null ? user.getSchoolId() : 1L;
+
+        if (isBlank(req.getTitle())) {
+            throw new BusinessException(ResultCode.PARAM_MISSING, "证书名称不能为空");
+        }
+        if (req.getEvidenceFileIds() == null || req.getEvidenceFileIds().isEmpty()) {
+            throw new BusinessException(ResultCode.PARAM_MISSING, "请至少上传 1 份证书文件");
+        }
+        requireNotFuture(req.getEventAt(), "获得时间");
+
+        AchievementCertificate cert = new AchievementCertificate();
+        cert.setSchoolId(schoolId);
+        cert.setUserId(userId);
+        cert.setTitle(req.getTitle().trim());
+        cert.setCategory(normalizeCategory(req.getCategory()));
+        cert.setEventAt(req.getEventAt());
+        cert.setSemesterId(resolveSemesterId(schoolId, req.getSemesterId(), req.getEventAt()));
+        cert.setIssuer(trimToNull(req.getIssuer()));
+        cert.setCertificateNo(trimToNull(req.getCertificateNo()));
+        cert.setAwardLevel(trimToNull(req.getAwardLevel()));
+        cert.setParticipantRole(trimToNull(req.getParticipantRole()));
+        cert = certificateRepository.save(cert);
+
+        bindFiles(req.getEvidenceFileIds(), userId, cert.getId());
+
+        return detail(String.valueOf(cert.getId()), userId);
+    }
+
+    /**
+     * 编辑证书（字段补丁语义）。
+     */
+    @Transactional
+    public AchievementDetailResponse update(String id, AchievementSaveRequest req, Long userId) {
+        AchievementCertificate cert = findOwnedCertificate(id, userId);
+
+        if (req.getTitle() != null) {
+            if (req.getTitle().isBlank()) {
+                throw new BusinessException(ResultCode.PARAM_MISSING, "证书名称不能为空");
+            }
+            cert.setTitle(req.getTitle().trim());
+        }
+        if (req.getCategory() != null) {
+            cert.setCategory(normalizeCategory(req.getCategory()));
+        }
+        if (req.getEventAt() != null) {
+            requireNotFuture(req.getEventAt(), "获得时间");
+            cert.setEventAt(req.getEventAt());
+        }
+        if (req.getSemesterId() != null) {
+            cert.setSemesterId(req.getSemesterId());
+        } else if (req.getEventAt() != null) {
+            Long resolved = resolveSemesterId(cert.getSchoolId(), null, req.getEventAt());
+            if (resolved != null) {
+                cert.setSemesterId(resolved);
+            }
+        }
+        if (req.getIssuer() != null) {
+            cert.setIssuer(trimToNull(req.getIssuer()));
+        }
+        if (req.getCertificateNo() != null) {
+            cert.setCertificateNo(trimToNull(req.getCertificateNo()));
+        }
+        if (req.getAwardLevel() != null) {
+            cert.setAwardLevel(trimToNull(req.getAwardLevel()));
+        }
+        if (req.getParticipantRole() != null) {
+            cert.setParticipantRole(trimToNull(req.getParticipantRole()));
+        }
+        certificateRepository.save(cert);
+
+        if (req.getEvidenceFileIds() != null) {
+            bindFiles(req.getEvidenceFileIds(), userId, cert.getId());
+        }
+
+        return detail(String.valueOf(cert.getId()), userId);
     }
 
     // ==================== 下载凭证 ====================
 
     @Transactional
-    public AchievementDownloadTicketResponse downloadTicket(String achievementId, String fileId, Long userId) {
-        Archive archive = findOwnedArchive(achievementId, userId);
+    public AchievementDownloadTicketResponse downloadTicket(String certificateId, String fileId, Long userId) {
+        AchievementCertificate cert = findOwnedCertificate(certificateId, userId);
 
         long attachmentId;
         try {
@@ -192,8 +264,8 @@ public class AchievementService {
 
         AttachmentRelation attachment = attachmentRelationRepository.findByIdAndUserId(attachmentId, userId)
                 .orElseThrow(() -> new BusinessException(ResultCode.DATA_NOT_EXIST, "文件不存在"));
-        if (!BIZ_TYPE_ARCHIVE.equals(attachment.getBizType())
-                || !Objects.equals(attachment.getBizId(), archive.getId())) {
+        if (!BIZ_TYPE_CERTIFICATE.equals(attachment.getBizType())
+                || !Objects.equals(attachment.getBizId(), cert.getId())) {
             throw new BusinessException(ResultCode.DATA_NOT_EXIST, "文件不存在");
         }
 
@@ -201,7 +273,7 @@ public class AchievementService {
 
         return AchievementDownloadTicketResponse.builder()
                 .url(url)
-                .fileName(composeDownloadName(userId, archive, attachment))
+                .fileName(composeDownloadName(userId, cert, attachment))
                 .mimeType(attachment.getMimeType())
                 .size(attachment.getFileSize())
                 .expiresAt(LocalDateTime.now().plusMinutes(10)
@@ -212,348 +284,126 @@ public class AchievementService {
 
     // ==================== 映射与组装 ====================
 
-    private AchievementListItemResponse toListItem(Archive archive, ChildData children,
-                                                   Map<Long, Integer> fileCounts, Map<Long, String> semesterNames,
+    private AchievementListItemResponse toListItem(AchievementCertificate cert,
+                                                   Map<Long, Integer> fileCounts,
+                                                   Map<Long, AttachmentRelation> covers,
                                                    DictCache dict) {
-        Extra extra = extraOf(archive, children, dict);
-        String category = categoryOf(archive.getArchiveType());
-        String materialStatus = materialStatusOf(archive);
+        String category = categoryOf(cert);
         return AchievementListItemResponse.builder()
-                .id(String.valueOf(archive.getId()))
-                .title(archive.getTitle())
+                .id(String.valueOf(cert.getId()))
+                .title(cert.getTitle())
                 .category(category)
                 .categoryLabel(CATEGORY_LABELS.get(category))
-                .level(extra.level)
-                .issuer(extra.issuer)
-                .eventAt(formatDate(extra.eventDate != null ? extra.eventDate : archive.getObtainedAt()))
-                .thumbnailUrl(null)
-                .fileCount(fileCounts.getOrDefault(archive.getId(), 0))
-                .materialStatus(materialStatus)
-                .materialLabel(MATERIAL_LABELS.get(materialStatus))
-                .sourceType(archive.getArchiveType())
-                .sourceId(archive.getId())
-                .updatedAt(formatDateTime(archive.getUpdatedAt()))
-                .tags(tagsOf(archive.getArchiveType()))
-                .version(versionOf(archive))
+                .level(dict.label(cert.getAwardLevel(), "award_level"))
+                .issuer(nvl(cert.getIssuer()))
+                .certificateNo(nvl(cert.getCertificateNo()))
+                .eventAt(formatDate(cert.getEventAt()))
+                .thumbnailUrl(thumbnailUrlOf(covers.get(cert.getId())))
+                .fileCount(fileCounts.getOrDefault(cert.getId(), 0))
+                .updatedAt(formatDateTime(cert.getUpdatedAt()))
                 .build();
     }
 
     /**
-     * 档案主表没有等级/单位/描述字段，这些信息在 archive_* 扩展表里。
-     * 扩展表缺失（历史种子数据）时保持空串，不用标题猜测填充。
+     * 申报预填字段：key 与申报接口请求体字段名一致，value 为库中原始编码/原文。
      */
-    private Extra extraOf(Archive archive, ChildData c, DictCache dict) {
-        Extra extra = new Extra();
-        Long id = archive.getId();
-        switch (normalizeType(archive.getArchiveType())) {
-            case "competition" -> {
-                ArchiveCompetition x = c.competition.get(id);
-                if (x != null) {
-                    extra.level = dict.label(x.getAwardLevel(), "award_level");
-                    put(extra, "竞赛类型", dict.label(x.getCompetitionType(), "competition_type"));
-                    put(extra, "参赛角色", dict.label(x.getParticipantRole(), "participant_role"));
-                }
-            }
-            case "scholarship" -> {
-                ArchiveScholarship x = c.scholarship.get(id);
-                if (x != null) {
-                    extra.level = dict.label(x.getAwardLevel(), "scholarship_award_level", "award_level");
-                    put(extra, "奖学金类别", dict.label(x.getScholarshipCategory(), "scholarship_level"));
-                }
-            }
-            case "certificate" -> {
-                ArchiveCertificate x = c.certificate.get(id);
-                if (x != null) {
-                    extra.issuer = nvl(x.getIssuingUnit());
-                    put(extra, "证书类型", dict.label(x.getCertificateType(), "certificate_type"));
-                    put(extra, "证书编号", x.getCertificateNo());
-                }
-            }
-            case "research" -> {
-                ArchiveResearch x = c.research.get(id);
-                if (x != null) {
-                    extra.level = dict.label(x.getProjectLevel(), "project_level");
-                    put(extra, "项目类型", dict.label(x.getProjectType(), "research_type"));
-                    put(extra, "参与角色", dict.label(x.getParticipantRole(), "participant_role"));
-                }
-            }
-            case "social_practice" -> {
-                ArchiveSocialPractice x = c.socialPractice.get(id);
-                if (x != null) {
-                    extra.issuer = nvl(x.getPracticeUnit());
-                    if (x.getStartDate() != null) extra.eventDate = x.getStartDate();
-                    put(extra, "实践地点", x.getPracticeLocation());
-                    put(extra, "参与角色", dict.label(x.getParticipantRole(), "participant_role"));
-                    if (x.getVolunteerHours() != null) {
-                        put(extra, "志愿时长", x.getVolunteerHours().stripTrailingZeros().toPlainString() + " 小时");
-                    }
-                }
-            }
-            case "internship" -> {
-                ArchiveInternship x = c.internship.get(id);
-                if (x != null) {
-                    extra.issuer = nvl(x.getCompanyName());
-                    if (x.getStartDate() != null) extra.eventDate = x.getStartDate();
-                    put(extra, "实习岗位", x.getPosition());
-                    put(extra, "实习地点", x.getLocation());
-                }
-            }
-            case "organization" -> {
-                ArchiveOrganization x = c.organization.get(id);
-                if (x != null) {
-                    extra.level = dict.label(x.getOrgLevel(), "organization_level");
-                    put(extra, "部门", x.getDepartment());
-                    put(extra, "职务", x.getPositionTitle());
-                }
-            }
-            case "training" -> {
-                ArchiveTrainingProject x = c.training.get(id);
-                if (x != null) {
-                    extra.description = nvl(x.getProjectContent());
-                    if (x.getStartDate() != null) extra.eventDate = x.getStartDate();
-                }
-            }
-            case "book_review" -> {
-                ArchiveBookReview x = c.bookReview.get(id);
-                if (x != null) {
-                    extra.description = nvl(x.getReviewContent());
-                    if (x.getReadMonth() != null) extra.eventDate = x.getReadMonth();
-                    put(extra, "书名", x.getBookName());
-                }
-            }
-            case "innovation" -> {
-                ArchiveInnovation x = c.innovation.get(id);
-                if (x != null) {
-                    extra.issuer = nvl(x.getCompanyName());
-                    if (x.getRegisteredAt() != null) extra.eventDate = x.getRegisteredAt();
-                    put(extra, "行业类型", dict.label(x.getIndustryType(), "industry_type"));
-                    put(extra, "项目类型", dict.label(x.getProjectType(), "company_type"));
-                    put(extra, "参与角色", dict.label(x.getParticipantRole(), "participant_role"));
-                }
-            }
-            default -> {
-                // 未知类型不猜测字段
-            }
-        }
+    private Map<String, Object> buildPrefill(AchievementCertificate cert, List<Long> evidenceFileIds) {
+        Map<String, Object> extra = new LinkedHashMap<>();
+        putPrefill(extra, "certificateName", cert.getTitle());
+        putPrefill(extra, "obtainedTime", formatDate(cert.getEventAt()));
+        putPrefill(extra, "issuingUnit", cert.getIssuer());
+        putPrefill(extra, "certificateNo", cert.getCertificateNo());
+        putPrefill(extra, "awardLevel", cert.getAwardLevel());
+        putPrefill(extra, "participantRole", cert.getParticipantRole());
+        putPrefill(extra, "semesterId", cert.getSemesterId());
+        putPrefill(extra, "evidenceFileIds", evidenceFileIds);
         return extra;
     }
 
-    private List<AchievementDetailResponse.FieldInfo> buildDetailFields(Archive archive, Extra extra,
-                                                                        String semesterName) {
+    private List<AchievementDetailResponse.FieldInfo> buildFields(AchievementCertificate cert, String level,
+                                                                  String role, String semesterName) {
         List<AchievementDetailResponse.FieldInfo> fields = new ArrayList<>();
-        fields.add(field("类型", CATEGORY_LABELS.get(categoryOf(archive.getArchiveType()))));
-        addField(fields, "等级", extra.level);
-        addField(fields, "颁发单位", extra.issuer);
+        fields.add(field("类型", CATEGORY_LABELS.get(categoryOf(cert))));
+        addField(fields, "等级", level);
+        addField(fields, "颁发单位", cert.getIssuer());
+        addField(fields, "证书编号", cert.getCertificateNo());
+        addField(fields, "个人角色", role);
         addField(fields, "学期", semesterName);
-        extra.extraFields.forEach((label, value) -> addField(fields, label, value));
         return fields;
     }
 
-    private AchievementDetailResponse.AuditInfo buildAudit(Archive archive) {
-        Integer status = archive.getStatus();
-        if (status == null) return null;
-        ApplyStatusEnum statusEnum = ApplyStatusEnum.of(status);
-        boolean hasFlow = archive.getAuditInfo() != null && archive.getAuditInfo().getSubmittedAt() != null;
-        if (statusEnum == ApplyStatusEnum.DRAFT && !hasFlow) return null;
-
-        Long auditorId = archive.getAuditInfo() == null ? null : archive.getAuditInfo().getAuditorId();
-        String reviewerName = auditorId == null ? ""
-                : userRepository.findById(auditorId).map(User::getName).orElse("");
-        LocalDateTime reviewedAt = archive.getAuditInfo() == null ? null : archive.getAuditInfo().getAuditedAt();
-
-        return AchievementDetailResponse.AuditInfo.builder()
-                .status(statusEnum.name().toLowerCase(Locale.ROOT))
-                .statusLabel(statusEnum.getLabel())
-                .reviewedAt(formatDateTime(reviewedAt))
-                .reviewerName(reviewerName)
-                .build();
-    }
-
     private AchievementDetailResponse.AttachmentInfo toAttachment(AttachmentRelation file) {
-        String url = "/api/v1/files/" + file.getId() + "/download";
+        // 直接返回 OSS 签名 URL：图片/PDF 可内嵌预览，其余类型仅下载
+        String url = null;
+        try {
+            url = ossFileService.getFileUrl(file.getFilePath(), file.getOriginalName());
+        } catch (Exception e) {
+            // 签名失败不影响详情信息展示，仅附件链接为空
+            log.warn("生成证书附件签名 URL 失败: fileId={}", file.getId(), e);
+        }
         return AchievementDetailResponse.AttachmentInfo.builder()
                 .fileId(String.valueOf(file.getId()))
                 .fileName(file.getOriginalName())
                 .mimeType(file.getMimeType())
                 .size(file.getFileSize())
                 .url(url)
-                .previewUrl(null)
+                .previewUrl(isPreviewable(file.getMimeType()) ? url : null)
                 .uploadedAt(formatDateTime(file.getCreatedAt()))
                 .isPrimary(file.getSortOrder() != null && file.getSortOrder() == 0)
                 .sortOrder(file.getSortOrder())
                 .build();
     }
 
-    // ==================== 查询辅助 ====================
+    // ==================== 分类 / 状态 ====================
 
-    private Archive findOwnedArchive(String id, Long userId) {
-        long archiveId;
-        try {
-            archiveId = Long.parseLong(id);
-        } catch (NumberFormatException e) {
-            throw new BusinessException(ResultCode.DATA_NOT_EXIST, "成果不存在或已删除");
+    private static String categoryOf(AchievementCertificate cert) {
+        String category = cert.getCategory();
+        return category != null && CATEGORY_LABELS.containsKey(category) ? category : CATEGORY_OTHER;
+    }
+
+    private static String normalizeCategory(String category) {
+        if (isBlank(category)) return CATEGORY_HONOR;
+        String cat = category.trim().toLowerCase(Locale.ROOT);
+        if (!CATEGORY_LABELS.containsKey(cat)) {
+            throw new BusinessException(ResultCode.PARAM_ERROR, "不支持的成果墙分类：" + category);
         }
-        return archiveRepository.findById(archiveId)
-                .filter(a -> Objects.equals(a.getUserId(), userId))
-                .orElseThrow(() -> new BusinessException(ResultCode.DATA_NOT_EXIST, "成果不存在或已删除"));
+        return cat;
     }
 
-    private Map<Long, Integer> loadFileCounts(List<Long> archiveIds) {
-        if (archiveIds.isEmpty()) return Map.of();
-        return attachmentRelationRepository.findByBizTypeAndBizIdIn(BIZ_TYPE_ARCHIVE, archiveIds)
-                .stream()
-                .collect(Collectors.groupingBy(AttachmentRelation::getBizId, Collectors.summingInt(f -> 1)));
+    private static boolean matchesCategory(AchievementCertificate cert, String category) {
+        if (isBlank(category) || "all".equalsIgnoreCase(category)) return true;
+        return categoryOf(cert).equalsIgnoreCase(category.trim());
     }
 
-    private Map<Long, String> loadSemesterNames(Collection<Archive> archives) {
-        Set<Long> ids = archives.stream()
-                .map(Archive::getSemesterId)
-                .filter(Objects::nonNull)
-                .collect(Collectors.toSet());
-        if (ids.isEmpty()) return Map.of();
-        return semesterRepository.findAllById(ids).stream()
-                .collect(Collectors.toMap(Semester::getId, Semester::getName));
+    private static boolean matchesKeyword(AchievementCertificate cert, String keyword) {
+        if (isBlank(keyword)) return true;
+        return cert.getTitle() != null && cert.getTitle().toLowerCase(Locale.ROOT)
+                .contains(keyword.trim().toLowerCase(Locale.ROOT));
     }
 
-    private ChildData loadChildren(List<Long> archiveIds) {
-        ChildData data = new ChildData();
-        if (archiveIds.isEmpty()) return data;
-        List<Long> ids = new ArrayList<>(archiveIds);
-
-        data.competition = index(competitionRepository.findByArchiveIdIn(ids), ArchiveCompetition::getArchiveId);
-        data.scholarship = index(scholarshipRepository.findByArchiveIdIn(ids), ArchiveScholarship::getArchiveId);
-        data.innovation = index(innovationRepository.findByArchiveIdIn(ids), ArchiveInnovation::getArchiveId);
-        data.research = index(researchRepository.findByArchiveIdIn(ids), ArchiveResearch::getArchiveId);
-        data.certificate = index(certificateRepository.findByArchiveIdIn(ids), ArchiveCertificate::getArchiveId);
-        data.organization = index(organizationRepository.findByArchiveIdIn(ids), ArchiveOrganization::getArchiveId);
-        data.socialPractice = index(socialPracticeRepository.findByArchiveIdIn(ids), ArchiveSocialPractice::getArchiveId);
-
-        // 以下三张扩展表 Repository 未提供批量查询，按当前页 ID 逐条查询（分页上限 50，可接受）
-        for (Long id : ids) {
-            internshipRepository.findByArchiveId(id).ifPresent(v -> data.internship.put(id, v));
-            trainingProjectRepository.findByArchiveId(id).ifPresent(v -> data.training.put(id, v));
-            bookReviewRepository.findByArchiveId(id).ifPresent(v -> data.bookReview.put(id, v));
-        }
-        return data;
-    }
-
-    private static <T> Map<Long, T> index(List<T> rows, Function<T, Long> key) {
-        return rows.stream().collect(Collectors.toMap(key, Function.identity()));
-    }
-
-    // ==================== 过滤与排序 ====================
-
-    private boolean matchesCategory(Archive archive, String category) {
-        if (category == null || category.isBlank() || "all".equals(category)) return true;
-        return categoryOf(archive.getArchiveType()).equals(category);
-    }
-
-    private boolean matchesStatus(Archive archive, String status) {
-        if (status == null || status.isBlank() || "all".equals(status)) return true;
-        return materialStatusOf(archive).equals(status);
-    }
-
-    private boolean matchesTag(Archive archive, String tag) {
-        if (tag == null || tag.isBlank()) return true;
-        return tagsOf(archive.getArchiveType()).contains(tag);
-    }
-
-    private boolean matchesKeyword(Archive archive, String keyword) {
-        if (keyword == null || keyword.isBlank()) return true;
-        String title = archive.getTitle();
-        return title != null && title.toLowerCase(Locale.ROOT).contains(keyword.trim().toLowerCase(Locale.ROOT));
-    }
-
-    private Comparator<Archive> comparatorOf(String sort) {
-        if ("date_asc".equals(sort)) {
-            return (a, b) -> {
-                LocalDate da = eventDateOf(a);
-                LocalDate db = eventDateOf(b);
-                if (da == null && db == null) return Long.compare(a.getId(), b.getId());
-                if (da == null) return 1;
-                if (db == null) return -1;
-                int cmp = da.compareTo(db);
-                return cmp != 0 ? cmp : Long.compare(a.getId(), b.getId());
-            };
-        }
-        if ("updated_desc".equals(sort)) {
-            return Comparator.comparing(Archive::getUpdatedAt,
-                            Comparator.nullsLast(Comparator.naturalOrder()))
-                    .reversed()
-                    .thenComparing(Archive::getId, Comparator.reverseOrder());
-        }
-        return (a, b) -> {
-            LocalDate da = eventDateOf(a);
-            LocalDate db = eventDateOf(b);
-            if (da == null && db == null) return Long.compare(b.getId(), a.getId());
-            if (da == null) return 1;
-            if (db == null) return -1;
-            int cmp = db.compareTo(da);
-            return cmp != 0 ? cmp : Long.compare(b.getId(), a.getId());
+    private static Comparator<AchievementCertificate> comparatorOf(String sort) {
+        String s = isBlank(sort) ? "date_desc" : sort.trim().toLowerCase(Locale.ROOT);
+        Comparator<AchievementCertificate> byIdDesc = Comparator.comparing(
+                AchievementCertificate::getId, Comparator.nullsLast(Comparator.reverseOrder()));
+        return switch (s) {
+            case "date_asc" -> Comparator.comparing(
+                    AchievementCertificate::getEventAt, Comparator.nullsLast(Comparator.naturalOrder()))
+                    .thenComparing(byIdDesc);
+            case "updated_desc" -> Comparator.comparing(
+                    AchievementCertificate::getUpdatedAt, Comparator.nullsLast(Comparator.reverseOrder()))
+                    .thenComparing(byIdDesc);
+            default -> Comparator.comparing(
+                    AchievementCertificate::getEventAt, Comparator.nullsLast(Comparator.reverseOrder()))
+                    .thenComparing(byIdDesc);
         };
-    }
-
-    private static LocalDate eventDateOf(Archive archive) {
-        return archive.getObtainedAt();
-    }
-
-    // ==================== 分类 / 状态 / 标签 ====================
-
-    /** 兼容种子数据的短编码与 ArchiveTypeEnum 的完整编码 */
-    private static String normalizeType(String type) {
-        if (type == null) return "";
-        return switch (type) {
-            case "academic_competition" -> "competition";
-            case "academic_research" -> "research";
-            case "honor_certificate" -> "certificate";
-            case "training_project" -> "training";
-            case "innovation_entrepreneurship" -> "innovation";
-            default -> type;
-        };
-    }
-
-    private static String categoryOf(String type) {
-        return switch (normalizeType(type)) {
-            case "competition" -> CATEGORY_CONTEST;
-            case "scholarship", "certificate" -> CATEGORY_HONOR;
-            case "research" -> CATEGORY_RESEARCH;
-            case "social_practice", "internship", "organization" -> CATEGORY_PRACTICE;
-            case "training" -> CATEGORY_COMPLETION;
-            default -> CATEGORY_OTHER;
-        };
-    }
-
-    /**
-     * 材料状态由审批状态推导：
-     * 已通过视为材料完整（已归档）；已退回即材料不齐；其余在流程中视为待审核。
-     */
-    private static String materialStatusOf(Archive archive) {
-        Integer status = archive.getStatus();
-        if (status != null && status == ApplyStatusEnum.APPROVED.getValue()) return "archived";
-        if (status != null && status == ApplyStatusEnum.REJECTED.getValue()) return "missing";
-        return "pending";
-    }
-
-    private static List<String> tagsOf(String type) {
-        return switch (normalizeType(type)) {
-            case "social_practice" -> List.of("social_practice");
-            case "internship" -> List.of("internship");
-            case "organization", "training" -> List.of("activity");
-            default -> List.of();
-        };
-    }
-
-    private static Integer versionOf(Archive archive) {
-        if (archive.getAuditInfo() == null || archive.getAuditInfo().getCurrentVersion() == null) return 1;
-        return archive.getAuditInfo().getCurrentVersion();
     }
 
     // ==================== 统计 ====================
 
-    private AchievementListResponse.Counts buildCounts(List<Archive> archives) {
+    private AchievementListResponse.Counts buildCounts(List<AchievementCertificate> certificates) {
         long honor = 0, contest = 0, practice = 0, research = 0, completion = 0, other = 0;
-        for (Archive a : archives) {
-            switch (categoryOf(a.getArchiveType())) {
+        for (AchievementCertificate c : certificates) {
+            switch (categoryOf(c)) {
                 case CATEGORY_HONOR -> honor++;
                 case CATEGORY_CONTEST -> contest++;
                 case CATEGORY_PRACTICE -> practice++;
@@ -563,7 +413,7 @@ public class AchievementService {
             }
         }
         return AchievementListResponse.Counts.builder()
-                .all(archives.size())
+                .all(certificates.size())
                 .honor(honor)
                 .contest(contest)
                 .practice(practice)
@@ -573,21 +423,148 @@ public class AchievementService {
                 .build();
     }
 
-    private AchievementListResponse.StatusCounts buildStatusCounts(List<Archive> archives) {
-        long archived = 0, missing = 0, pending = 0;
-        for (Archive a : archives) {
-            switch (materialStatusOf(a)) {
-                case "archived" -> archived++;
-                case "missing" -> missing++;
-                default -> pending++;
-            }
+    // ==================== 文件 ====================
+
+    private List<AttachmentRelation> filesOf(Long certificateId) {
+        return attachmentRelationRepository
+                .findByBizTypeAndBizIdOrderBySortOrderAsc(BIZ_TYPE_CERTIFICATE, certificateId);
+    }
+
+    private Map<Long, Integer> loadFileCounts(List<Long> certificateIds) {
+        if (certificateIds.isEmpty()) return Map.of();
+        return attachmentRelationRepository.findByBizTypeAndBizIdIn(BIZ_TYPE_CERTIFICATE, certificateIds)
+                .stream()
+                .collect(Collectors.groupingBy(AttachmentRelation::getBizId, Collectors.summingInt(f -> 1)));
+    }
+
+    /** 每个证书取一张图片作为封面；同证书多图时按 sortOrder 升序、再按 id 升序取第一张 */
+    private Map<Long, AttachmentRelation> loadCovers(List<Long> certificateIds) {
+        if (certificateIds.isEmpty()) return Map.of();
+        return attachmentRelationRepository.findByBizTypeAndBizIdIn(BIZ_TYPE_CERTIFICATE, certificateIds)
+                .stream()
+                .filter(f -> isImage(f.getMimeType()))
+                .collect(Collectors.toMap(
+                        AttachmentRelation::getBizId,
+                        Function.identity(),
+                        (a, b) -> isBetterCover(a, b) ? a : b));
+    }
+
+    private static boolean isBetterCover(AttachmentRelation a, AttachmentRelation b) {
+        int sa = a.getSortOrder() == null ? Integer.MAX_VALUE : a.getSortOrder();
+        int sb = b.getSortOrder() == null ? Integer.MAX_VALUE : b.getSortOrder();
+        if (sa != sb) return sa < sb;
+        return a.getId() != null && b.getId() != null && a.getId() < b.getId();
+    }
+
+    /** 证书封面图签名 URL；无图片附件时为 null（前端展示占位图） */
+    private String thumbnailUrlOf(AttachmentRelation file) {
+        if (file == null) return null;
+        try {
+            return ossFileService.getFileUrl(file.getFilePath());
+        } catch (Exception e) {
+            // 单张封面签名失败不影响整个成果墙列表
+            log.warn("生成证书封面签名 URL 失败: fileId={}", file.getId(), e);
+            return null;
         }
-        return AchievementListResponse.StatusCounts.builder()
-                .all(archives.size())
-                .archived(archived)
-                .missing(missing)
-                .pending(pending)
-                .build();
+    }
+
+    private static boolean isImage(String mimeType) {
+        return mimeType != null && mimeType.startsWith("image/");
+    }
+
+    private static boolean isPreviewable(String mimeType) {
+        return isImage(mimeType) || "application/pdf".equalsIgnoreCase(mimeType);
+    }
+
+    private void bindFiles(List<Long> fileIds, Long userId, Long certificateId) {
+        if (fileIds == null || fileIds.isEmpty()) {
+            return;
+        }
+        for (Long fileId : fileIds) {
+            bindFile(fileId, userId, certificateId);
+        }
+    }
+
+    private void bindFile(Long fileId, Long userId, Long certificateId) {
+        AttachmentRelation relation = attachmentRelationRepository.findByIdAndUserId(fileId, userId)
+                .orElseThrow(() -> new BusinessException(ResultCode.DATA_NOT_EXIST, "文件不存在"));
+        if (relation.getDeletedAt() != null) {
+            throw new BusinessException(ResultCode.DATA_NOT_EXIST, "文件不存在");
+        }
+        FileStatusEnum fileStatus = FileStatusEnum.of(relation.getFileStatus());
+        // 幂等：已绑定本证书直接放行，重复保存不会报错
+        if (fileStatus == FileStatusEnum.BOUND
+                && BIZ_TYPE_CERTIFICATE.equals(relation.getBizType())
+                && certificateId.equals(relation.getBizId())) {
+            return;
+        }
+        if (fileStatus == null || !fileStatus.isBindable()) {
+            throw new BusinessException(ResultCode.BIZ_STATUS_NOT_OPERABLE, "文件已关联，不能重复绑定");
+        }
+        relation.setBizType(BIZ_TYPE_CERTIFICATE);
+        relation.setBizId(certificateId);
+        relation.setFileStatus(FileStatusEnum.BOUND.getValue());
+        relation.setTempExpireAt(null);
+        attachmentRelationRepository.save(relation);
+    }
+
+    // ==================== 查询辅助 ====================
+
+    private AchievementCertificate findOwnedCertificate(String id, Long userId) {
+        long certificateId;
+        try {
+            certificateId = Long.parseLong(id);
+        } catch (NumberFormatException e) {
+            throw new BusinessException(ResultCode.DATA_NOT_EXIST, "证书不存在或已删除");
+        }
+        return certificateRepository.findByIdAndUserId(certificateId, userId)
+                .orElseThrow(() -> new BusinessException(ResultCode.DATA_NOT_EXIST, "证书不存在或已删除"));
+    }
+
+    private User loadUser(Long userId) {
+        return userRepository.findById(userId)
+                .orElseThrow(() -> new BusinessException(ResultCode.TOKEN_INVALID, "用户不存在"));
+    }
+
+    private Map<Long, String> loadSemesterNames(Collection<AchievementCertificate> certificates) {
+        Set<Long> ids = certificates.stream()
+                .map(AchievementCertificate::getSemesterId)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+        if (ids.isEmpty()) return Map.of();
+        return semesterRepository.findAllById(ids).stream()
+                .collect(Collectors.toMap(Semester::getId, Semester::getName));
+    }
+
+    /** 未显式指定学期时，按获得时间归集到覆盖该日期的启用学期；未命中返回 null */
+    private Long resolveSemesterId(Long schoolId, Long semesterId, LocalDate eventAt) {
+        if (semesterId != null) {
+            return semesterId;
+        }
+        if (eventAt == null) {
+            return null;
+        }
+        return semesterRepository.findActiveBySchoolIdAndDate(schoolId, eventAt).stream()
+                .findFirst()
+                .map(Semester::getId)
+                .orElse(null);
+    }
+
+    private void requireNotFuture(LocalDate value, String label) {
+        if (value != null && value.isAfter(LocalDate.now())) {
+            throw new BusinessException(ResultCode.PARAM_ERROR, label + "不能大于当前时间");
+        }
+    }
+
+    private String composeDownloadName(Long userId, AchievementCertificate cert, AttachmentRelation attachment) {
+        String userNo = userRepository.findById(userId).map(User::getUserNo).orElse("");
+        String date = cert.getEventAt() == null ? "" : cert.getEventAt().toString().replace("-", "");
+        String ext = "";
+        String original = attachment.getOriginalName();
+        int dot = original == null ? -1 : original.lastIndexOf('.');
+        if (dot >= 0) ext = original.substring(dot);
+        String name = (userNo + "_" + cert.getTitle() + "_" + date).replaceAll("[\\\\/:*?\"<>|]", "_");
+        return name + ext;
     }
 
     // ==================== 格式化 ====================
@@ -604,10 +581,20 @@ public class AchievementService {
         return value == null ? "" : value;
     }
 
-    private static void put(Extra extra, String label, String value) {
-        if (value != null && !value.isBlank()) {
-            extra.extraFields.put(label, value);
-        }
+    private static String trimToNull(String value) {
+        if (value == null) return null;
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    private static boolean isBlank(String value) {
+        return value == null || value.isBlank();
+    }
+
+    private static void putPrefill(Map<String, Object> extra, String key, Object value) {
+        if (value == null) return;
+        if (value instanceof String s && s.isBlank()) return;
+        extra.put(key, value);
     }
 
     private static AchievementDetailResponse.FieldInfo field(String label, String value) {
@@ -620,28 +607,17 @@ public class AchievementService {
         }
     }
 
-    private String composeDownloadName(Long userId, Archive archive, AttachmentRelation attachment) {
-        String userNo = userRepository.findById(userId).map(User::getUserNo).orElse("");
-        String date = archive.getObtainedAt() == null ? "" : archive.getObtainedAt().toString().replace("-", "");
-        String ext = "";
-        String original = attachment.getOriginalName();
-        int dot = original == null ? -1 : original.lastIndexOf('.');
-        if (dot >= 0) ext = original.substring(dot);
-        String name = (userNo + "_" + archive.getTitle() + "_" + date).replaceAll("[\\\\/:*?\"<>|]", "_");
-        return name + ext;
-    }
-
     // ==================== 内部结构 ====================
 
     /**
      * 单次请求内的字典编码 → 显示名缓存。
-     * 按 dictTypes 顺序查找，字典未命中时回退原始值（兼容自由文本，如自定义参与角色）。
+     * 字典未命中时回退原始值（兼容自由文本）。
      */
     private final class DictCache {
         private final Map<String, Map<String, String>> cache = new HashMap<>();
 
         private String label(String code, String... dictTypes) {
-            if (code == null || code.isBlank()) return nvl(code);
+            if (code == null || code.isBlank()) return "";
             for (String type : dictTypes) {
                 Map<String, String> map = cache.computeIfAbsent(type, t ->
                         dictionaryRepository.findActiveByDictType(t).stream()
@@ -651,26 +627,5 @@ public class AchievementService {
             }
             return code;
         }
-    }
-
-    private static final class Extra {
-        private String level = "";
-        private String issuer = "";
-        private String description = "";
-        private LocalDate eventDate;
-        private final Map<String, String> extraFields = new LinkedHashMap<>();
-    }
-
-    private static final class ChildData {
-        private Map<Long, ArchiveCompetition> competition = Map.of();
-        private Map<Long, ArchiveScholarship> scholarship = Map.of();
-        private Map<Long, ArchiveInnovation> innovation = Map.of();
-        private Map<Long, ArchiveResearch> research = Map.of();
-        private Map<Long, ArchiveCertificate> certificate = Map.of();
-        private Map<Long, ArchiveInternship> internship = new HashMap<>();
-        private Map<Long, ArchiveOrganization> organization = Map.of();
-        private Map<Long, ArchiveTrainingProject> training = new HashMap<>();
-        private Map<Long, ArchiveSocialPractice> socialPractice = Map.of();
-        private Map<Long, ArchiveBookReview> bookReview = new HashMap<>();
     }
 }
