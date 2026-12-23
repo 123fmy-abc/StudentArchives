@@ -138,6 +138,19 @@ public class ExportTemplateRenderService {
         return pdfBytes;
     }
 
+    /**
+     * 通用 HTML → PDF 渲染入口（供年度成长报告等自带完整 HTML 版式的业务复用）。
+     * <p>
+     * 与模板导出共用同一套中文字体探测与注册逻辑（字体别名 {@code CJK}），
+     * 页面尺寸、边距、页眉页脚由传入 HTML 中的 {@code @page} 规则决定。
+     */
+    public byte[] renderHtmlToPdf(String html) {
+        if (html == null || html.isBlank()) {
+            throw new BusinessException(ResultCode.OPERATION_FAILED, "待渲染的 HTML 内容为空");
+        }
+        return htmlToPdf(html);
+    }
+
     // ==================== 配置列合并 ====================
 
     /**

@@ -16,6 +16,6 @@ public interface ArchiveSocialPracticeRepository extends JpaRepository<ArchiveSo
 
     Optional<ArchiveSocialPractice> findByArchiveId(Long archiveId);
 
-    /** 按档案 ID 列表批量查询（评分重算读取公益活动/志愿服务数据源） */
+    /** 按档案 ID 列表批量查询（评分重算读取公益活动/志愿服务数据源、年度报告聚合） */
     List<ArchiveSocialPractice> findByArchiveIdIn(Collection<Long> archiveIds);
 }
