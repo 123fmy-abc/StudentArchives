@@ -7,9 +7,11 @@ import com.example.studentarchives.dto.Fmy.common.response.AvatarUploadResponse;
 import com.example.studentarchives.dto.Fmy.common.response.FilePreviewResponse;
 import com.example.studentarchives.dto.Fmy.common.response.FileUploadResponse;
 import com.example.studentarchives.dto.Fmy.common.response.IndicatorTreeResponse;
+import com.example.studentarchives.dto.Fmy.common.response.OcrResultResponse;
 import com.example.studentarchives.dto.Fmy.common.response.SemesterItemResponse;
 import com.example.studentarchives.dto.Fmy.formtemplate.response.FormTemplateRenderResponse;
 import com.example.studentarchives.service.Fmy.CommonService;
+import com.example.studentarchives.service.Fmy.OcrService;
 import com.example.studentarchives.service.Fmy.SuggestionService;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
@@ -42,6 +44,7 @@ public class CommonController {
 
     private final CommonService commonService;
     private final SuggestionService suggestionService;
+    private final OcrService ocrService;
 
     // ==================== 文件上传 ====================
 
@@ -152,6 +155,28 @@ public class CommonController {
 
         commonService.unbindFile(fileId, userId);
         return ApiResult.success("已解除关联", null);
+    }
+
+    // ==================== 证书 OCR 识别 ====================
+
+    /**
+     * 证书/佐证材料 OCR 识别
+     * <p>
+     * 供「成果墙上传证书」与「申报上传佐证资料」两个场景使用：先经 {@code POST /common/upload}
+     * 上传文件拿到 fileId，再调用本接口获取识别出的建议字段，由前端确认后回填表单。
+     * 仅返回建议值，不写入任何业务数据；AI 未配置或识别失败时返回 {@code recognized=false}
+     * 与提示信息，不阻塞上传与填表流程。
+     *
+     * @param fileId 文件 ID（须为当前用户上传）
+     * @param userId 当前登录用户 ID
+     * @return OCR 识别结果
+     */
+    @PostMapping("/files/{fileId}/ocr")
+    public ApiResult<OcrResultResponse> recognizeFile(
+            @PathVariable Long fileId,
+            @AuthenticationPrincipal Long userId) {
+
+        return ApiResult.success(ocrService.recognize(fileId, userId));
     }
 
     // ==================== 头像上传 ====================
